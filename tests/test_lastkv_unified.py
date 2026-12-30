@@ -728,6 +728,50 @@ def test_hf_retrofit_posttrain_kl_opd_export_and_qwen4_imports(tmp_path: Path) -
     assert report["compression_ratio"] > 1.5
 
 
+def _tiny_retrofit(num_layers: int, **retrofit_kwargs):
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from lastkv.models.hf_retrofit import retrofit_hf_causal_lm
+
+    torch.manual_seed(0)
+    cfg = LlamaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    return retrofit_hf_causal_lm(LlamaForCausalLM(cfg), chunk_size=8, **retrofit_kwargs).eval()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("donor", [2, 3])
+@pytest.mark.parametrize("prompt_len", [5, 8, 20, 48])
+def test_hf_retrofit_sliding_1c_generation_matches_forward(donor: int, prompt_len: int) -> None:
+    """Cached greedy decode must pick the same tokens as the full forward pass."""
+    model = _tiny_retrofit(4, donor_layers=(donor,), prev_chunk_mode="sliding_1c")
+    seq, _ = model.prefill_and_generate(torch.randint(0, 128, (2, prompt_len)), max_new_tokens=24)
+    logits = model(seq)["logits"][:, prompt_len - 1 : -1]
+    chosen = logits.gather(-1, seq[:, prompt_len:, None]).squeeze(-1)
+    torch.testing.assert_close(chosen, logits.amax(-1), atol=1e-5, rtol=0)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mode", ["sliding_1c", "blend", "sliding_1c_blend_1c"])
+def test_hf_retrofit_matches_full_kv_when_donor_kv_equals_own_kv(mode: str) -> None:
+    """If donor and consumer KV are identical, sharing the donor KV must not change the output."""
+    model = _tiny_retrofit(2, donor_layers=(0,), prev_chunk_mode=mode, execution_mode="chunk_major")
+    donor, consumer = model.backbone.layers
+    consumer.load_state_dict(donor.state_dict())
+    # Make the donor layer an identity map so both layers project the same hidden states
+    donor.self_attn.o_proj.weight.zero_()
+    donor.mlp.down_proj.weight.zero_()
+    x = torch.randint(0, 128, (2, 44))
+    torch.testing.assert_close(model(x)["logits"], model(x, force_full_kv=True)["logits"], atol=1e-5, rtol=0)
+
+
 def test_3d_nvs_autoregressive_view_stream_training() -> None:
     """Verify causal interleaved multi-view NVS training computes finite L2/PSNR and full grads."""
     torch.manual_seed(53)
