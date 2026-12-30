@@ -397,7 +397,7 @@ class LastKVRetrofittedCausalLM(nn.Module):
                     adapter = self.adapters[str(l_idx)] if str(l_idx) in self.adapters else None
                     # Past donor chunks available strictly before this chunk (or including current if donor < l_idx)
                     d_chunks = donor_hist[d_id]
-                    n_completed_prev_chunks = len(consumer_prev[l_idx])
+                    n_completed_prev_chunks = c_start // C
                     # Local own history chunks (at most 1 for sliding_1c/blend, 2 for sliding_1c_blend_1c)
                     prev_own = consumer_prev[l_idx]
 
@@ -547,7 +547,7 @@ class LastKVRetrofittedCausalLM(nn.Module):
         fullkv_bytes = batch_size * self.num_layers * seq_len * per_tok_layer
         n_donors = len(self.donor_layers)
         n_consumers = self.num_layers - n_donors
-        cons_win = min(seq_len, self.retrofit_config.chunk_size + self.retrofit_config.sink_tokens)
+        cons_win = min(seq_len, self.retrofit_config.chunk_size - 1 + self.retrofit_config.sink_tokens)
         lastkv_bytes = batch_size * (n_donors * seq_len + n_consumers * cons_win) * per_tok_layer
         return {
             "num_layers": self.num_layers,
@@ -646,10 +646,11 @@ class LastKVRetrofittedCausalLM(nn.Module):
                         attn_out, _ = sdpa_with_lse(
                             q, k_loc, v_loc, attn_mask=own_mask, is_causal=(cur_len > 1 and own_mask is None)
                         )
-                    # Keep strictly bounded local window (<= C tokens)
-                    if s_loc > C:
-                        k_loc = k_loc[:, :, -C:, :].contiguous()
-                        v_loc = v_loc[:, :, -C:, :].contiguous()
+                    # Keep C - 1 tokens so the next token sees exactly C own tokens, itself included
+                    drop = s_loc - (C - 1)
+                    if drop > 0:
+                        k_loc = k_loc[:, :, drop:, :].contiguous()
+                        v_loc = v_loc[:, :, drop:, :].contiguous()
                     consumer_windows[l_idx] = (k_loc, v_loc)
                 h = self._run_decoder_layer_with_attn_out(layer, h, attn_out)
             h = self.backbone.norm(h)
