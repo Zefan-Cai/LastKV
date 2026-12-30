@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lastkv"
+version = "0.2.0"
+description = "The last layer's KV cache — PyTorch and Triton library for 1-layer shared KV cache inference and training."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "LastKV Authors" }
+]
+keywords = ["kv-cache", "llm", "vlm", "video-generation", "3d", "novel-view-synthesis", "triton", "flash-attention", "vllm"]
+dependencies = [
+    "torch>=2.4",
+    "huggingface_hub>=0.25",
+    "safetensors>=0.4",
+    "numpy>=1.24",
+    "triton>=3.0; (platform_machine == 'x86_64' or platform_machine == 'aarch64') and sys_platform == 'linux'",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=4.45",
+    "huggingface_hub>=0.25",
+]
+llm = [
+    "transformers>=4.45",
+]
+videogen = []
+nvs = []
+vllm = [
+    "vllm>=0.6.0",
+]
+train = [
+    "flash-attn>=2.6",
+    "transformers>=4.45",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+lastkv-patch-vllm = "lastkv.integrations.vllm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lastkv*"]
+
+[tool.setuptools.package-data]
+"lastkv.integrations.vllm" = ["qwen4_overlay/**/*.py"]
+"lastkv.models.nvs_3d" = ["trainer/configs/*.yaml", "trainer/train.sh", "trainer/README.md"]

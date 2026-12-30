@@ -1,0 +1,12 @@
+# Production vLLM V1 image pre-patched with LastKV for LastKV-Qwen4-Preview serving
+ARG BASE_VLLM_IMAGE=vllm/vllm-openai:latest
+FROM ${BASE_VLLM_IMAGE}
+
+WORKDIR /workspace/LastKV
+COPY . /workspace/LastKV
+
+RUN pip install --no-cache-dir --no-deps -e . && \
+    lastkv-patch-vllm --apply && \
+    lastkv-patch-vllm --status
+
+ENTRYPOINT ["vllm"]

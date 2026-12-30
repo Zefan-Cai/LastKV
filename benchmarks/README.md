@@ -1,0 +1,148 @@
+# LastKV `1×–8× NVIDIA H100 80GB` Benchmarks (Throughput, Latency, Memory, Concurrency & Horizon)
+
+All Video and 3D measurements below were collected on **`8× NVIDIA H100 80GB HBM3`** (`79.18 GiB` usable VRAM/GPU = `633.44 GiB` node total) using **100% symmetric, zero-approximation Hopper optimizations** on **BOTH Standard Transformer (`Full-KV Turbo`: `hf_turbo` / `fullkv_turbo`) and `LastKV Turbo` (`akv_turbo` / `lastkv_turbo`)**:
+
+- **Identical fused Triton kernels**: RMSNorm + modality AdaLN, gated residual + RMSNorm, packed QKV GEMM + fused QK-RMSNorm + 3D-RoPE direct BHSD write, coalesced SwiGLU, and coalesced BHSD→BSD transpose.
+- **Identical zero-extra-VRAM weight packing**: Hoisted 50-layer AdaLN GEMM with a single NCCL `all_reduce` (Video) and packed `w_qkv` / `w_gu` projections (3D).
+- **Identical zero-spike memory optimizations**: `b_tile`-streamed boundary I/O (`proj_in` / `norm_out` / `proj_out`), zero-copy tail slots (`StaticKVBuffer` / pre-padded `prev`), compact micro-batching near the `79.18 GiB` OOM wall, `>1M`-token / 64-bit-stride LSE-tiled cuDNN FlashAttention, and multi-GPU NCCL CUDA Graphs (`cos_sim > 0.9999`, CUDA Graph `max_diff = 0.0`).
+
+Raw machine-readable JSON logs for every table are stored in [`results/`](results/).
+
+---
+
+## 1. Autoregressive Video Generation (`LastKV-H3`, `33.12B`, `50L → 1L`)
+
+- **Configuration**: `50` DiT layers, `56` heads, `head_dim = 128`, `hidden = 5376`, `ffn = 14336`, BF16 weights + FP32 boundary heads (`61.73 GiB`), `832 × 480 @ 24 fps` (`1,950` video tokens + `144` text tokens per 5-latent-frame chunk = `17` RGB frames/chunk).
+- **Throughput definitions**:
+  - `video tok/s` = `active_streams × 1,950 / step_seconds`
+  - `4-step RGB FPS` = `active_streams × 17 / (5 × step_seconds)` (distilled 4-step + 1 clean commit pass)
+  - `50-step RGB FPS` = `active_streams × 17 / (51 × step_seconds)` (full 50-step Flow-Matching + 1 clean commit pass)
+
+### 1.1 End-to-End 5-Second Video Generation Time & Streaming Throughput (`1×–8× H100`)
+
+| Deployment | Workload | **`Full-KV Turbo` (`hf_turbo`)** | **`LastKV Turbo` (`akv_turbo`)** | **Gain vs. Full-KV** |
+|---|---|---:|---:|---:|
+| **`8× H100 (TP=8)`** | 50-step E2E 5s clip (`B = 1`) | `17.24 s` (`10.9 GiB/gpu`) | **`17.18 s` (`9.2 GiB/gpu`)** | **`1.003×` faster · `-81%` KV** |
+| **`8× H100` Whole-Node** | 4-step streaming 5s clips | `0.99 s / clip` (`120.76 FPS`, `69.3k tok/s`, `12` streams) | **`0.99 s / clip` (`120.86 FPS`, `69.3k tok/s`, `32` streams)** | **`1.001×` FPS · `2.7×` active streams** |
+| **`4× H100 (TP=4)`** | 50-step E2E 5s clip (`B = 1`) | `24.36 s` (`21.3 GiB/gpu`) | `25.69 s` (`18.1 GiB/gpu`) | `0.95×` speed · `-81%` KV |
+| **`2× H100 (TP=2)`** | 50-step E2E 5s clip (`B = 1`) | `41.09 s` (`42.0 GiB/gpu`) | `43.27 s` (`35.7 GiB/gpu`) | `0.95×` speed · `-81%` KV |
+| **`1× H100 (TP=1)`** | 50-step / 4-step 5s clip (`B = 1`) | **OOM at `4.25 s`** (`5/7` chunks) | **`74.31 s` (50-step) / `5.9 s` (4-step)** (`70.9 GiB`) | **Unlocks single-GPU 5s–163s rollout** |
+
+### 1.2 Barrier-Synchronized All-8-GPU Simultaneous Whole-Node Video Throughput
+
+Measured across all 8 H100 GPUs executing simultaneously behind `dist.barrier()`, picking the best topology (`8×TP1`, `4×TP2`, `2×TP4`, `1×TP8`) symmetrically for each method ([`results/node_8xh100_simultaneous_extreme.json`](results/node_8xh100_simultaneous_extreme.json)):
+
+| Target Horizon | **`hf_turbo` Best Topology** | **`hf_turbo` Throughput** (`4-step FPS` · `50-step FPS` · `video tok/s`) | **`akv_turbo` Best Topology** | **`akv_turbo` Throughput** (`4-step FPS` · `50-step FPS` · `video tok/s`) | **Whole-Node Gain** |
+|---|---|---:|---|---:|---:|
+| **5s (`k=6`)** | `4×TP2` (`12` str, `59.2G`) | `120.76 FPS` · `11.84 FPS` · `69.3k tok/s` | `8×TP1` (`32` str, `73.8G`) | **`120.86 FPS` · `11.85 FPS` · `69.3k tok/s`** | **`+0.1%` FPS · `2.7×` streams** |
+| **10s (`k=13`)** | `4×TP2` (`8` str, `68.1G`) | `90.93 FPS` · `8.91 FPS` · `52.1k tok/s` | `8×TP1` (`24` str, `72.1G`) | **`93.32 FPS` · `9.15 FPS` · `53.5k tok/s`** | **`+2.6%` FPS · `3.0×` streams** |
+| **20s (`k=27`)** | `4×TP2` (`4` str, `67.8G`) | `61.83 FPS` · `6.06 FPS` · `35.5k tok/s` | `8×TP1` (`16` str, `71.1G`) | **`65.58 FPS` · `6.43 FPS` · `37.6k tok/s`** | **`+6.1%` FPS · `4.0×` streams** |
+| **30s (`k=41`)** | `2×TP4` (`4` str, `70.6G`) | `44.89 FPS` · `4.40 FPS` · `25.7k tok/s` | `8×TP1` (`16` str, `72.6G`) | **`49.24 FPS` · `4.83 FPS` · `28.2k tok/s`** | **`+9.7%` FPS · `4.0×` streams** |
+| **60s (`k=83`)** | `2×TP4` (`2` str, `70.5G`) | `26.12 FPS` · `2.56 FPS` · `15.0k tok/s` | `8×TP1` (`8` str, `72.0G`) | **`26.52 FPS` · `2.60 FPS` · `15.2k tok/s`** | **`+1.5%` FPS · `4.0×` streams** |
+| **90s (`k=125`)** | `1×TP8` (`1` str, `49.0G`) | `17.72 FPS` · `1.74 FPS` · `10.2k tok/s` | `8×TP1` (`8` str, `71.7G`) | **`18.68 FPS` · `1.83 FPS` · `10.7k tok/s`** | **`+5.4%` FPS · `8.0×` streams** |
+| **120s (`k=167`)** | `1×TP8` (`1` str, `62.7G`) | `13.94 FPS` · `1.37 FPS` · `8.0k tok/s` | `4×TP2` (`16` str, `61.9G`) | `12.79 FPS` · `1.25 FPS` · `7.3k tok/s` | **`16.0×` streams** (`0.92×` FPS) |
+| **144.5s (`k=203`)** | `1×TP8` (`1` str, `74.5G`, eager; OOM w/ CG) | `11.67 FPS` (eager) | `1×TP8` (`1` str, **`10.5G`**, CG) / `4×TP2` (**`16` str**, CG) | **`10.94 FPS`** (`6.3k tok/s`) / **`10.75 FPS`** (`16` str) | **`16.0×` streams · `-85.9%` VRAM** |
+
+### 1.3 Physical OOM-Cliff Max Continuous Video Horizon (`TP = 1 / 2 / 4 / 8`, `B = 1`)
+
+Raw JSONs: [`video_h3_extreme_tp1.json`](results/video_h3_extreme_tp1.json) · [`tp2`](results/video_h3_extreme_tp2.json) · [`tp4`](results/video_h3_extreme_tp4.json) · [`tp8`](results/video_h3_extreme_tp8.json)
+
+| Deployment | **`Full-KV Turbo` (`hf_turbo`)** Max Horizon | **`LastKV Turbo` (`akv_turbo`)** Max Horizon | **Horizon Gain** |
+|---|---:|---:|---:|
+| **`1× H100 (TP=1)`** | `4.25 s` (`k=5`, `102f`, `75.57 GiB`, OOM@`k=6`) | **`163.6 s` (`2.73 min`, `k=230`, `3,927f`, `77.27 GiB`, OOM@`k=235`)** | **`38.5×`** (**1 GPU beats `8×H100` Full-KV `145.9s`!**) |
+| **`2× H100 (TP=2)`** | `24.8 s` (`k=34`, `595f`, `76.48 GiB/gpu`, OOM@`k=35`) | **`1,098.6 s` (`18.31 min`, `k=1550`, `26,367f`, `75.18 GiB/gpu`, OOM@`k=1575`)** | **`44.3×`** |
+| **`4× H100 (TP=4)`** | `65.2 s` (`k=91`, `1,564f`, `76.27 GiB/gpu`, OOM@`k=92`) | **`2,727.8 s` (`45.46 min`, `k=3850`, `65,467f`, `72.68 GiB/gpu`, OOM@`k=3900`)** | **`41.8×`** |
+| **`8× H100 (TP=8)`** | `145.9 s` (`2.43 min`, `k=205`, `3,502f`, `533.7G` KV, `76.16G/gpu`, OOM@`k=206`) | **`6,092.4 s` (`101.54 min` / `1.69 hr`, `k=8600`, `146,217f`, `546.3G` KV, `76.47G/gpu`, OOM@`k=8700`)** | **`41.8×`** |
+
+### 1.4 `8× H100 (TP=8)` Per-Step Latency, Single-Stream Throughput & KV Scaling (`B = 1`)
+
+| Video Length | `hf_turbo` KV | `akv_turbo` KV | KV Compression | **`hf_turbo`** Step (`video tok/s`, `Pk/GPU`, CG) | **`akv_turbo`** Step (`video tok/s`, `Pk/GPU`, CG) |
+|---|---:|---:|---:|---:|---:|
+| **5s (`k=6`, `119f`)** | `15.62 G` | `2.93 G` | **5.3×** | `43.67 ms` (`44.7k tok/s`, `10.32G`, CG) | `45.33 ms` (`43.0k tok/s`, `8.76G`, CG) |
+| **10s (`k=13`, `238f`)** | `33.85 G` | `3.37 G` | **10.0×** | `52.36 ms` (`37.2k tok/s`, `12.60G`, CG) | `55.29 ms` (`35.3k tok/s`, `8.83G`, CG) |
+| **20s (`k=27`, `476f`)** | `70.30 G` | `4.26 G` | **16.5×** | `69.64 ms` (`28.0k tok/s`, `17.16G`, CG) | `76.63 ms` (`25.4k tok/s`, `8.99G`, CG) |
+| **30s (`k=41`, `714f`)** | `106.75 G` | `5.14 G` | **20.8×** | `86.81 ms` (`22.5k tok/s`, `21.71G`, CG) | `97.40 ms` (`20.0k tok/s`, `9.14G`, CG) |
+| **60s (`k=83`, `1,428f`)** | `216.09 G` | `7.80 G` | **27.7× (-96.4%)** | `138.98 ms` (`14.0k tok/s`, `35.38G`, CG) | `150.63 ms` (`12.9k tok/s`, `9.56G`, CG) |
+| **90s (`k=125`, `2,142f`)** | `325.44 G` | `10.46 G` | **31.1× (-96.8%)** | `191.79 ms` (`10.2k tok/s`, `49.05G`, CG) | `213.76 ms` (`9.1k tok/s`, `9.89G`, CG) |
+| **120s (`k=167`, `2,856f`)** | `434.79 G` | `13.11 G` | **33.2× (-97.0%)** | `243.33 ms` (`8.0k tok/s`, `62.72G`, CG) | `269.16 ms` (`7.2k tok/s`, `10.23G`, CG) |
+| **144.5s (`k=203`, `3,468f`)** | `528.52 G` | `15.39 G` | **34.3× (-97.1%)** | `291.30 ms` (`6.7k tok/s`, `74.52G`, No CG) | `317.25 ms` (`6.1k tok/s`, **`10.51G`, CG**) |
+| **145.9s (`k=205`, `3,502f`)** | `533.72 G` | `15.52 G` | **34.4× (-97.1%)** | `372.80 ms` (`5.2k tok/s`, `76.16G`, cliff) | `~320 ms` (`~6.1k tok/s`, `10.5G`, CG) |
+| **7.93 min (`k=671`, `11,424f`)** | **OOM** | `44.98 G` | **38.8× (-97.4%)** | **OOM** | `985.96 ms` (`14.30G`) |
+| **30.10 min (`k=2549`, `43,350f`)** | **OOM** | `163.72 G` | **40.5× (-97.5%)** | **OOM** | `4,144.88 ms` (`29.36G`) |
+| **64.94 min (`k=5500`, `93,517f`)** | **OOM** | `350.31 G` | **40.9× (-97.6%)** | **OOM** | `8,290.15 ms` (`52.68G`) |
+| **101.54 min (`k=8600`, `146,217f`)** | **OOM (`22.4 TB` req.)** | **`546.32 G`** | **41.0× (-97.6%)** | **OOM** | **`14,038.1 ms` (`76.47G`)** |
+
+### 1.5 Physical OOM-Cliff Max Concurrency (`B_max`) Across `TP = 1 / 2 / 4 / 8`
+
+| Target Length | `TP=1` (`hf` / **`akv`**) | `TP=2` (`hf` / **`akv`**) | `TP=4` (`hf` / **`akv`**) | `TP=8` **`hf_turbo`** | `TP=8` **`akv_turbo`** | **`TP=8` Concurrency Gain** |
+|---|---:|---:|---:|---:|---:|---:|
+| **5s (`k=6`)** | `0` / **`5`** | `5` / **`31`** (`6.2×`) | `15` / **`82`** (`5.5×`) | `34` (`75.3G`, OOM@35) | **`174`** (`76.0G`, OOM@176) | **`5.1×`** |
+| **10s (`k=13`)** | `0` / **`4`** | `2` / **`27`** (`13.5×`) | `7` / **`72`** (`10.3×`) | `16` (`76.3G`, OOM@17) | **`154`** (`75.6G`, OOM@156) | **`9.6×`** |
+| **20s (`k=27`)** | `0` / — | `1` / — | — / — | `7` (`73.2G`, OOM@8) | **`130`** (`75.8G`, OOM@132) | **`18.6×`** |
+| **30s (`k=41`)** | `0` / **`3`** | `0` / **`16`** (`∞`) | `2` / **`50`** (`25.0×`) | `5` (`75.2G`, OOM@6) | **`110`** (`75.5G`, OOM@112) | **`22.0×`** |
+| **60s (`k=83`)** | `0` / **`2`** | `0` / **`11`** (`∞`) | `1` / **`32`** (`32.0×`) | `2` (`63.0G`, OOM@3) | **`76`** (`75.6G`, OOM@78) | **`38.0×`** |
+| **90s (`k=125`)** | `0` / — | `0` / — | `0` / — | `1` (`49.1G`, OOM@2) | **`58`** (`75.6G`, OOM@60) | **`58.0×`** |
+| **120s (`k=167`)** | `0` / — | `0` / — | `0` / — | `1` (`62.8G`, OOM@2) | **`46`** (`74.4G`, OOM@48) | **`46.0×`** |
+| **149s (`k=209`)** | `0` / — | `0` / — | `0` / — | **`0` (OOM)** | **`38`** (`75.3G`, OOM@40) | **`∞` (`38` vs `0`)** |
+
+---
+
+## 2. 3D Novel-View Synthesis (`LastKV-NVS`, `184.8M`, `24L → 1L`)
+
+- **Configuration**: `24` layers, `dim = 768`, `12` heads, `head_dim = 64`, `patch_size = 8`, `196` tensors (`184,800,768` params); `DL3DV 512 × 512` (`4,096` tok/view) and `Objaverse 1024 × 1024` (`16,384` tok/view). **Exact `24.0×` (`-95.8%`) KV cache compression**.
+
+### 2.1 `8× H100` Whole-Node Interactive & Multi-Scene Throughput (`views/s`, `FPS`, `tok/s`)
+
+Raw JSONs: [`node_8xh100_interactive_and_multiscene.json`](results/node_8xh100_interactive_and_multiscene.json) · [`node_8xh100_simultaneous_extreme.json`](results/node_8xh100_simultaneous_extreme.json)
+
+| Workload & Context | **`Full-KV Turbo` (`fullkv_turbo`)** | **`LastKV Turbo` (`lastkv_turbo`)** | **Measured Gain** |
+|---|---|---|---:|
+| **`2×TP=4` Interactive (`DL3DV 512²`, `8v / 24v / 48v / 256v`)** | `167.6 / 80.5 / 45.3 / 9.39 FPS` (`686.5k tok/s` peak, `0.85–18.29G/gpu`) | **`167.7 / 80.5 / 45.2 / 9.38 FPS` (`687.1k tok/s` peak, `0.22–0.95G/gpu`)** | **`1.000×` speed · `24×` smaller KV** |
+| **`2×TP=4` Interactive (`Objaverse 1024²`, `4v / 8v / 16v / 64v`)** | `31.8 / 19.5 / 11.1 / 3.10 FPS` (`520.8k tok/s` peak, `1.71–18.59G/gpu`) | **`31.9 / 19.5 / 11.1 / 3.10 FPS` (`523.2k tok/s` peak, `0.37–1.07G/gpu`)** | **`1.000×` speed · `24×` smaller KV** |
+| **`8×TP=1` Multi-Scene (`DL3DV 512²`, `48v`)** | `40` scenes: `64.84 v/s` (`265.6k tok/s`, `69.8G/gpu`) | **`128` sc: `66.25 v/s` (`271.4k tok/s`, `11.2G`)** · **`1,056` sc: `63.91 v/s` (`261.8k tok/s`)** | **`26.4×` scenes · `+2.2%` peak tok/s** |
+| **`8×TP=1` High-Res Objects (`Objaverse 1024²`, `16v`)** | `24` obj: `12.13 v/s` (`198.7k tok/s`); `32` obj: `11.40 v/s` (`73.7G`) | **`736` obj: `12.12 v/s` (`198.6k tok/s`)** · **`768` obj: `11.77 v/s` (`192.8k tok/s`)** | **`24.0×` objects · `+3.3%` at full cap.** |
+| **`8×TP=1` `1.05M`-Token (`DL3DV 512²`, `256v`)** | `8` scenes: `12.29–12.69 v/s` (`50.3k–52.0k tok/s`, `72.8G/gpu`) | **`200` sc: `12.34–12.68 v/s`** · **`64` sc: `12.49–12.73 v/s` (`51.2k–52.1k tok/s`, `25.3G`)** | **`25.0×` scenes · `+1.6%` peak tok/s** |
+| **`8×TP=1` `1.05M`-Token (`Objaverse 1024²`, `64v`)** | `8` objects: `3.07 v/s` (`50.4k tok/s`, `74.0G/gpu`) | **`64` obj: `3.15 v/s` (`51.5k tok/s`, `26.8G`)** *(up to `192` resident)* | **`24.0×` objects · `+2.6%` tok/s** |
+| **`2.10M`-Token Extreme (`DL3DV 512²`, `512v`)** | `8×TP1` **OOM** → forced `2×TP4`: **`2` scenes (`4.60 v/s`, `18.8k tok/s`, `36.3G/gpu`)** | **`8×TP1` (zero NCCL): `96` scenes (`6.21 v/s`, `25.4k tok/s`) · peak `6.25 v/s` (`25.6k tok/s`, `32` sc)** | **`48.0×` scenes · `+35.9%` whole-node tok/s!** |
+| **`2.10M`-Token Extreme (`Objaverse 1024²`, `128v`)** | `8×TP1` **OOM** → forced `2×TP4`: **`2` objects (`1.54 v/s`, `25.2k tok/s`, `36.6G/gpu`)** | **`8×TP1` (zero NCCL): `96` objects (`1.55 v/s`, `25.5k tok/s`) · peak `1.56 v/s` (`25.6k tok/s`, `32` obj)** | **`48.0×` objects · `+1.3%` whole-node tok/s** |
+
+### 2.2 `1× H100 80GB` Exact OOM-Cliff Max Context Views (`26.74M` Tokens)
+
+Raw JSON: [`results/nvs_3d_extreme_1gpu.json`](results/nvs_3d_extreme_1gpu.json)
+
+| Domain & Resolution | **`Full-KV Turbo` (`fullkv_turbo`)** | **`LastKV Turbo` (`lastkv_turbo`)** | **Context Capacity Gain** |
+|---|---:|---:|---:|
+| **`Objaverse 1024²`** (`16,384` tok/view) | `66` views (`1.08M` tok, `74.25 GiB` KV, `78.28 GiB` pk, OOM@`68v`) | **`1,632` views (`26.74M` tok, `76.50 GiB` KV, `78.18 GiB` pk, OOM@`1,648v`)** | **`24.73×`** (`-95.8%` KV) |
+| **`DL3DV 512²`** (`4,096` tok/view) | `264` views (`1.08M` tok, `74.25 GiB` KV, `77.88 GiB` pk, OOM@`268v`) | **`6,528` views (`26.74M` tok, `76.50 GiB` KV, `77.79 GiB` pk, OOM@`6,592v`)** | **`24.73×`** (`-95.8%` KV) |
+
+### 2.3 `1× H100 80GB` Interactive Sub-View Ray / Patch Query Throughput (`CUDAGraph`)
+
+| Domain & Context | Query Size (`S_q` patches / rays) | **`Full-KV Turbo`** (`ms` · `q/s` · `Mrays/s` · KV) | **`LastKV Turbo`** (`ms` · `q/s` · `Mrays/s` · KV) | **Parity & KV Gain** |
+|---|---:|---:|---:|---:|
+| **`DL3DV 512²` (`48v`, `197k` tok)** | `256` (`16.4k` rays) | `39.24 ms` · `25.5 q/s` · `0.42 Mrays/s` · `13.50G` | **`39.24 ms` · `25.5 q/s` · `0.42 Mrays/s` · `0.56G`** | **`1.000×` · `24×` less KV** |
+| **`DL3DV 512²` (`48v`, `197k` tok)** | `1,024` (`65.5k` rays) | `40.73 ms` · `24.6 q/s` · `1.61 Mrays/s` · `13.50G` | **`40.71 ms` · `24.6 q/s` · `1.61 Mrays/s` · `0.56G`** | **`1.000×` · `24×` less KV** |
+| **`DL3DV 512²` (`48v`, `197k` tok)** | `4,096` (`262k` rays) | `135.66 ms` · `7.4 q/s` · `1.93 Mrays/s` · `13.50G` | **`135.56 ms` · `7.4 q/s` · `1.93 Mrays/s` · `0.56G`** | **`1.001×` · `24×` less KV** |
+| **`DL3DV 512²` (`256v`, `1.05M` tok)** | `1,024` (`65.5k` rays) | `222.40 ms` · `4.5 q/s` · `0.29 Mrays/s` · `72.00G` | **`222.34 ms` · `4.5 q/s` · `0.29 Mrays/s` · `3.00G`** | **`1.000×` · `24×` less KV** |
+| **`Objaverse 1024²` (`16v`, `262k` tok)** | `1,024` (`65.5k` rays) | `53.72 ms` · `18.6 q/s` · `1.22 Mrays/s` · `18.00G` | **`53.73 ms` · `18.6 q/s` · `1.22 Mrays/s` · `0.75G`** | **`1.000×` · `24×` less KV** |
+| **`Objaverse 1024²` (`64v`, `1.05M` tok)** | `1,024` (`65.5k` rays) | `222.06 ms` · `4.5 q/s` · `0.29 Mrays/s` · `72.00G` | **`221.73 ms` · `4.5 q/s` · `0.30 Mrays/s` · `3.00G`** | **`1.001×` · `24×` less KV** |
+
+---
+
+## 3. Reproducing the Benchmarks
+
+```bash
+# Single-point Video LastKV-H3 Turbo benchmark (outputs median_step_ms, video_tok_per_s, agg_rgb_fps_4steps/50steps)
+torchrun --nproc_per_node=8 benchmarks/bench_video_h3.py --mode akv_turbo --cudagraph --chunks 6,41,83,167,203
+
+# Full OOM-cliff Video Horizon & Concurrency sweep (TP=1, 2, 4, or 8)
+torchrun --nproc_per_node=8 benchmarks/bench_extreme_h100.py video_tp --tp-label tp8 --out video_h3_tp8.json
+
+# 1xH100 3D LastKV-NVS Turbo single-point benchmark (outputs views_per_sec & tok_per_sec)
+python benchmarks/bench_3d_nvs.py --turbo --domain dl3dv --views 8,48,256 --modes lastkv_turbo,fullkv_turbo
+
+# 1xH100 3D Max Context Views (up to 6,528 views / 26.74M tokens) + Sub-View Ray Query Throughput
+python benchmarks/bench_extreme_h100.py nvs_1gpu --out nvs_3d_1gpu.json
+
+# Barrier-synchronized all-8-GPU simultaneous whole-node Video & 3D serving throughput
+torchrun --nproc_per_node=8 benchmarks/bench_extreme_h100.py node_8gpu --out node_8gpu.json
+```
