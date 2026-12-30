@@ -4,7 +4,7 @@ Multi-stage distributed DDP training codebase for the 24-layer, `d=768` (`184.8M
 
 - [`ZefanCai/LastKV-NVS-DL3DV`](https://huggingface.co/ZefanCai/LastKV-NVS-DL3DV) (`128^2 -> 256^2 -> 512^2`)
 - [`ZefanCai/LastKV-NVS-Objaverse`](https://huggingface.co/ZefanCai/LastKV-NVS-Objaverse) (`256^2 -> 512^2 -> 1024^2`)
-- Project Blog: [https://zefancai.com/LastKV.github.io/](https://zefancai.com/LastKV.github.io/)
+- Project Blog: [https://zefancai.com/en/blog/lastkv/](https://zefancai.com/en/blog/lastkv/)
 
 Checkpoints saved by `trainer.py` match `lastkv.models.nvs_3d.LastKVNVSModel` parameter-for-parameter (`196` tensors, exact shapes).
 

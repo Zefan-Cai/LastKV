@@ -1,6 +1,6 @@
 # LastKV
 
-[Blog](https://zefancai.com/LastKV.github.io/) ·
+[Blog](https://zefancai.com/en/blog/lastkv/) ·
 [Hugging Face Models](https://huggingface.co/collections/ZefanCai/lastkv)
 
 **LastKV** is a unified PyTorch + Triton library for **1-layer shared KV cache** inference and training across three generative modalities:
