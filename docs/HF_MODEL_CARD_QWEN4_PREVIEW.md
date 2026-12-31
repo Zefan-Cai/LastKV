@@ -1,13 +1,27 @@
-# `LastKV-Qwen4-Preview` — Model Card & Hard Facts
+# `LastKV-Qwen4-Preview` — Model Card & Hard Facts (`R05`)
 
-[`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) is a `10L → 1L` Global KV Cache retrofit of Qwen4-35B-A3B (`30` GatedDeltaNet layers + `10` QSA Full-Attention layers collapsed to **1** shared full-horizon donor layer `[L27]`, cutting global attention KV cache by **-90.0% / 10.0×**, from `20 KiB/tok` down to `2 KiB/tok` in BF16).
+[`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) is a `10L → 1L` Global KV Cache retrofit of Qwen4-35B-A3B (`30` GatedDeltaNet layers + `10` QSA Full-Attention layers collapsed to **1** shared full-horizon donor layer **`L27`**, with `L3, L7, L11, L15, L19, L23` as earlier consumers and **`L31, L35, L39` as trailing consumers**, cutting global attention KV cache by **-90.0% / 10.0×**, from `20 KiB/tok` down to `2 KiB/tok` in BF16).
 
-## Hard Facts & Scope Boundaries
+## Hard Facts & Scope Boundaries (Aligned Across GitHub, Blog & All 4 HF Model Cards)
 
-- **GPU Weight Footprint vs Disk Size**: The HF checkpoint is `113.83 GB` on disk (`33` safetensors shards) because Qwen4 includes a `~41 GB` CPU-staged `ple_embedding.ngram_embedding` (`20.48B` n-gram table). GPU-resident model weights are **~70 GB BF16** (~36 GB FP8, ~20 GB W4A16).
-- **Transient Consumer Scratchpad**: The `9` consumer attention layers hold only a bounded local window (`C = 2048` + `sink = 256`), using **~36 MiB/seq** active (`~72 MiB/seq` with `bs = 2048` APC-safe 2-block window), capped at **~288 MiB** for `B = 8` concurrent requests regardless of whether context is `32K` or `1M`.
-- **Retrofit Budget (Not Zero-Shot)**: Produced via lightweight post-training (`<0.1%` pretraining compute) using Same-Weight `Full-KV (10L) → 1-KV (1L)` Deep-Chunk KL distillation and On-Policy Distillation (OPD-RL). At inference, the `DualSubspaceAdapter` adds **0 extra KV bytes** and keeps the shared donor KV cache 100% immutable and Automatic Prefix Caching (APC) compatible.
-- **License**: LastKV library code is **MIT Licensed**; the opt-in vLLM overlay retains Apache-2.0 headers; model weights follow Qwen4's upstream license.
+| Topic | Exact Fact |
+| :--- | :--- |
+| **Dual License Boundary (Code vs. Weights)** | **Code**: Core LastKV library is **MIT Licensed**; opt-in vLLM overlay retains upstream **Apache-2.0** headers. **Weights**: Model checkpoints inherit their respective **upstream base-model weight licenses** (separate from MIT code). |
+| **Weight Size (`GPU-Resident` vs. `HF Disk`)** | **~70 GB BF16 / ~35 GB FP8 / ~20 GB INT4** GPU-resident (`35B` active MoE). The `113.83 GB` HF BF16 repo size includes Qwen4's `~41 GB` CPU-staged `ple_embedding.ngram_embedding` (`20.48B` n-gram table), which stays in host RAM during serving. |
+| **Donor vs. Consumer Layers & GDN State** | Shared global donor layer is **`L27`** (0-indexed). Earlier full-attention layers (`L3, L7, L11, L15, L19, L23`) and trailing full-attention layers (**`L31, L35, L39`**) are **consumers**. All `30` GatedDeltaNet (GDN) layers retain their fixed `O(1)` recurrent state unchanged. |
+| **Global KV Cache Footprint** | **`20 → 2 KiB/tok` BF16** (`-90.0%` / `10.0×`), **`1 KiB/tok` FP8 KV** (`20×`), **`~0.56 KiB/tok` INT4 KV** (`~35×`). |
+| **Transient Chunk Scratchpad** | Bounded local window (`C = 2048` + `sink = 256`) on the `9` consumer layers: **~36 MiB/seq** active (`~72 MiB/seq` APC-safe 2-block window), **capped at ~288 MiB** at `max_batched_tokens = 16K` (`B = 8` active sequences), strictly `O(1)` independent of sequence length (`32K`–`1M`). |
+| **Retrofit Compute (Not Zero-Shot)** | LastKV is **not** a zero-shot weightless inference switch: retrofitting a pretrained model uses **`<0.1%` pretraining compute** (Same-Weight `Full-KV → 1-KV` Deep-Chunk KL + OPD-RL) to train zero-KV-overhead `DualSubspaceAdapter` projections. Published HF weights run out of the box. |
+| **RULER Scope (`32K–512K Full` vs. `1M Core-5`)** | `32K–128K` reports both **All-6** (`94.3% vs 95.1%`) and **Core-5** (`99.79% vs 100.00%`); `256K` (`100.0% tie`) and `512K` (`98.75% vs 100.0%`) report **Core-5**; **`1M` (`~956K` tok)** reports both **All-6 (`94.79% vs 91.15%, +3.65 pp`)** and **Core-5 (`98.75% vs 99.38%`)** separately so metric scopes are never conflated. |
+
+### Released Companion Checkpoints (All 4 HF Repositories)
+
+| HF Repository | Modality & Architecture | KV Compression | License Boundary (Code / Weights) |
+| :--- | :--- | :---: | :--- |
+| [`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) | LLM / VLM (`30` GDN + `10` Full → `1L` donor `L27`, `L31/L35/L39` consumers) | **`10.0×`** (`20 → 2 KiB/tok`) | Code: MIT (vLLM overlay: Apache-2.0) / Weights: Upstream Qwen4 license |
+| [`ZefanCai/LastKV-H3`](https://huggingface.co/ZefanCai/LastKV-H3) | Causal Video DiT (`50L → 1L` donor `L49`, `33.12B`, ~62 GB BF16) | **Up to `41.0×`** (`-97.6%`) | Code: MIT / Weights: LastKV-H3 release terms |
+| [`ZefanCai/LastKV-NVS-DL3DV`](https://huggingface.co/ZefanCai/LastKV-NVS-DL3DV) | 3D NVS Scene (`24L → 1L` donor `L23`, `184.8M`, `512×512`) | **`24.0×`** (`-95.8%`) | Code: MIT / Weights: MIT |
+| [`ZefanCai/LastKV-NVS-Objaverse`](https://huggingface.co/ZefanCai/LastKV-NVS-Objaverse) | 3D NVS Object (`24L → 1L` donor `L23`, `184.8M`, `1024×1024`) | **`24.0×`** (`-95.8%`) | Code: MIT / Weights: MIT |
 
 ## Full-Set Symmetric Benchmark Summary (`LastKV-Qwen4-Preview 1L` vs `Stock Qwen4 10L`)
 
@@ -31,6 +45,9 @@
 pip install -e .
 lastkv-patch-vllm --apply
 vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code
+
+# Verify long-context APC, mini-RULER, and 24-request refcount integrity:
+python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview
 ```
 
-For multi-turn dynamic tool-calling (where new `<tools>...</tools>` schemas are injected mid-conversation), enable pinned full-KV tool spans via `pinned_full_kv_spans` (or `detect_tool_schema_spans`) in `lastkv.models.hf_retrofit` / `lastkv.integrations.vllm`.
+For multi-turn dynamic tool-calling (where new `<tools>...</tools>` schemas are injected mid-conversation), enable pinned full-KV tool spans via `LASTKV_PIN_TOOL_SPANS=1` (vLLM V1) or `pinned_full_kv_spans` (`lastkv.models.hf_retrofit`).
