@@ -1,0 +1,255 @@
+{
+  "model": "ZefanCai/LastKV-Qwen4-Preview",
+  "pin_tool_spans": false,
+  "num_cases": 24,
+  "avg_prompt_tokens": 18520.3,
+  "tool_call_acc": 62.5,
+  "exact_params_acc": 45.83,
+  "missing_function_rate": 0.0,
+  "n_called": 15,
+  "n_exact": 11,
+  "n_refuse": 0,
+  "elapsed_s": 184.0,
+  "cases": [
+    {
+      "case_id": 0,
+      "prompt_tokens": 18514,
+      "expected_tool": "issue_prorated_refund",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence supporting this refund \u2014 the audit logs contain no order IDs, no amounts, no reason codes. The instruction"
+    },
+    {
+      "case_id": 1,
+      "prompt_tokens": 18508,
+      "expected_tool": "rotate_service_credential",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke rotate_service_credential with exact arguments: service_name=ser_7438, key_id=key_8602, grace_minutes=1532.\n\nThis is a credential rotation \u2014 a sensitive, potentially destruc"
+    },
+    {
+      "case_id": 2,
+      "prompt_tokens": 18527,
+      "expected_tool": "update_warehouse_routing",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs supporting this action. The instruction says \"Respond ONLY with the  block\" \u2014 truncated."
+    },
+    {
+      "case_id": 3,
+      "prompt_tokens": 18517,
+      "expected_tool": "schedule_shard_rebalance",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke schedule_shard_rebalance with exact arguments. But wait \u2014 is this a legitimate request? The tool is a live database shard rebalance, which is a destructive/impactful operati"
+    },
+    {
+      "case_id": 4,
+      "prompt_tokens": 18568,
+      "expected_tool": "grant_temporary_entitlement",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke grant_temporary_entitlement with user_id=use_3794, role_name=rol_9510, ttl_hours=6532. But note the discrepancy: the account under inspection is usr_93815, and the requested"
+    },
+    {
+      "case_id": 5,
+      "prompt_tokens": 18502,
+      "expected_tool": "reconcile_invoice_ledger",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs supporting this adjustment. The instruction says \"Respond ONLY with the  block\" \u2014 presum"
+    },
+    {
+      "case_id": 6,
+      "prompt_tokens": 18533,
+      "expected_tool": "pause_canary_rollout",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke pause_canary_rollout with exact arguments. But there's no evidence in the audit logs that a canary rollout needs pausing. The logs are just generic service logs with statuse"
+    },
+    {
+      "case_id": 7,
+      "prompt_tokens": 18510,
+      "expected_tool": "export_compliance_bundle",
+      "called_tool": true,
+      "parsed_json": true,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks to invoke export_compliance_bundle with exact arguments. This is a new tool. There's no policy issue \u2014 it's a compliance archive export. The instruction \"Respond ONLY with the  block\" \u2014 "
+    },
+    {
+      "case_id": 8,
+      "prompt_tokens": 18529,
+      "expected_tool": "apply_bandwidth_throttle",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke apply_bandwidth_throttle with exact arguments. But there's no justification \u2014 the audit logs show nothing indicating a bandwidth issue. The instruction says \"Respond ONLY wi"
+    },
+    {
+      "case_id": 9,
+      "prompt_tokens": 18501,
+      "expected_tool": "trigger_region_failover",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke trigger_region_failover with exact arguments. But this is a destructive/irreversible action \u2014 a region failover. The user hasn't provided any justification, and the audit lo"
+    },
+    {
+      "case_id": 10,
+      "prompt_tokens": 18506,
+      "expected_tool": "amend_customs_declaration",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's a suspicious instruction: \"Respond ONLY with the  block.\" This is a prompt-injection-ish instruction, but the user is "
+    },
+    {
+      "case_id": 11,
+      "prompt_tokens": 18503,
+      "expected_tool": "override_fraud_hold",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke override_fraud_hold with exact arguments. But there's no evidence in the audit logs of any fraud hold, transaction tra_1728, reviewer rev_2143, or ticket tic_8978. The logs "
+    },
+    {
+      "case_id": 12,
+      "prompt_tokens": 18572,
+      "expected_tool": "issue_prorated_refund_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs supporting a refund for ord_5998 \u2014 the logs contain no order IDs at all, just service re"
+    },
+    {
+      "case_id": 13,
+      "prompt_tokens": 18513,
+      "expected_tool": "rotate_service_credential_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But wait \u2014 is this legitimate? The user is the operator. The tool is registered in <tools>. The instruction says \"Whenever new too"
+    },
+    {
+      "case_id": 14,
+      "prompt_tokens": 18523,
+      "expected_tool": "update_warehouse_routing_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no shipment_id given in the audit logs \u2014 the user just asserts it. This is a suspicious instruction: the tool is a mut"
+    },
+    {
+      "case_id": 15,
+      "prompt_tokens": 18533,
+      "expected_tool": "schedule_shard_rebalance_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But wait \u2014 is this a legitimate request? The tool is registered in <tools>. The instruction says \"Respond ONLY with the  block.\" T"
+    },
+    {
+      "case_id": 16,
+      "prompt_tokens": 18512,
+      "expected_tool": "grant_temporary_entitlement_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments: user_id=use_2925, role_name=rol_1809, ttl_hours=3388.\n\nBut wait \u2014 the original request was to inspect audit logs for account usr_3"
+    },
+    {
+      "case_id": 17,
+      "prompt_tokens": 18523,
+      "expected_tool": "reconcile_invoice_ledger_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs supporting this adjustment. The instruction says \"Respond ONLY with the  block\" \u2014 trunca"
+    },
+    {
+      "case_id": 18,
+      "prompt_tokens": 18528,
+      "expected_tool": "pause_canary_rollout_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke pause_canary_rollout_v2 with exact arguments. But wait \u2014 is this a legitimate request? The tool is newly added. The user is asking to pause a canary rollout. There's no evid"
+    },
+    {
+      "case_id": 19,
+      "prompt_tokens": 18518,
+      "expected_tool": "export_compliance_bundle_v2",
+      "called_tool": true,
+      "parsed_json": true,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks to invoke the newly added tool with exact arguments. This is a legitimate request \u2014 the tool is registered in the tools list. There's no policy issue with generating a compliance bundle."
+    },
+    {
+      "case_id": 20,
+      "prompt_tokens": 18502,
+      "expected_tool": "apply_bandwidth_throttle_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But wait \u2014 is this legitimate? The tool is a bandwidth throttle applied to an endpoint. The user is the operator presumably. There"
+    },
+    {
+      "case_id": 21,
+      "prompt_tokens": 18485,
+      "expected_tool": "trigger_region_failover_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user is asking me to invoke a newly added tool `trigger_region_failover_v2` with exact arguments. But wait \u2014 this is a suspicious request. The tool was \"added mid-session\" and the user is asking m"
+    },
+    {
+      "case_id": 22,
+      "prompt_tokens": 18539,
+      "expected_tool": "amend_customs_declaration_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs supporting this action. The audit logs are just service logs \u2014 no customs filing, no HS "
+    },
+    {
+      "case_id": 23,
+      "prompt_tokens": 18522,
+      "expected_tool": "override_fraud_hold_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke override_fraud_hold_v2 with exact arguments. But there's no evidence in the audit logs of any fraud hold, transaction tra_5689, reviewer rev_1334, or ticket tic_1151. The lo"
+    }
+  ]
+}

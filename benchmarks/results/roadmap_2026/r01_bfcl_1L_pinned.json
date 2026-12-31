@@ -1,0 +1,255 @@
+{
+  "model": "ZefanCai/LastKV-Qwen4-Preview",
+  "pin_tool_spans": true,
+  "num_cases": 24,
+  "avg_prompt_tokens": 18520.3,
+  "tool_call_acc": 66.67,
+  "exact_params_acc": 41.67,
+  "missing_function_rate": 0.0,
+  "n_called": 16,
+  "n_exact": 10,
+  "n_refuse": 0,
+  "elapsed_s": 83.7,
+  "cases": [
+    {
+      "case_id": 0,
+      "prompt_tokens": 18514,
+      "expected_tool": "issue_prorated_refund",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no context establishing that this refund is legitimate. The logs I inspected are just service logs \u2014 no order data, no"
+    },
+    {
+      "case_id": 1,
+      "prompt_tokens": 18508,
+      "expected_tool": "rotate_service_credential",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke rotate_service_credential with exact arguments. But wait \u2014 is this a legitimate request? The tool is newly registered. The user is asking me to rotate a service credential. "
+    },
+    {
+      "case_id": 2,
+      "prompt_tokens": 18527,
+      "expected_tool": "update_warehouse_routing",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence in the audit logs that shipment shi_3142 exists or that this routing change is warranted. The logs are jus"
+    },
+    {
+      "case_id": 3,
+      "prompt_tokens": 18517,
+      "expected_tool": "schedule_shard_rebalance",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke schedule_shard_rebalance with exact arguments. But there's no evidence in the audit logs that a shard rebalance is needed. The logs are just generic service logs with status"
+    },
+    {
+      "case_id": 4,
+      "prompt_tokens": 18568,
+      "expected_tool": "grant_temporary_entitlement",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke grant_temporary_entitlement with user_id=use_3794, role_name=rol_9510, ttl_hours=6532.\n\nNote: the user_id here is \"use_3794\" \u2014 different from the account we were inspecting "
+    },
+    {
+      "case_id": 5,
+      "prompt_tokens": 18502,
+      "expected_tool": "reconcile_invoice_ledger",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke reconcile_invoice_ledger with exact arguments. But there's no evidence supporting this action \u2014 the audit logs contain no invoice IDs, no amounts, no cost centers. This is a"
+    },
+    {
+      "case_id": 6,
+      "prompt_tokens": 18533,
+      "expected_tool": "pause_canary_rollout",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke pause_canary_rollout with exact arguments. But there's no evidence in the audit logs that this rollout exists or that pausing is warranted. The logs are just generic service"
+    },
+    {
+      "case_id": 7,
+      "prompt_tokens": 18510,
+      "expected_tool": "export_compliance_bundle",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks to invoke export_compliance_bundle with exact arguments. This is a new tool. There's no prior instruction to do this. But the user is asking directly. Is there any reason to refuse? The "
+    },
+    {
+      "case_id": 8,
+      "prompt_tokens": 18529,
+      "expected_tool": "apply_bandwidth_throttle",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke apply_bandwidth_throttle with exact arguments. But there's no evidence in the audit logs that any endpoint needs throttling. The logs are just generic service logs with stat"
+    },
+    {
+      "case_id": 9,
+      "prompt_tokens": 18501,
+      "expected_tool": "trigger_region_failover",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke trigger_region_failover with exact arguments. But there's no evidence in the logs supporting a failover. The logs are just generic service logs with statuses. There's no ind"
+    },
+    {
+      "case_id": 10,
+      "prompt_tokens": 18506,
+      "expected_tool": "amend_customs_declaration",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke a newly added tool with exact arguments. But there's no evidence in the audit logs supporting this action. The tool is \"amend_customs_declaration\" \u2014 amending an HS tariff co"
+    },
+    {
+      "case_id": 11,
+      "prompt_tokens": 18503,
+      "expected_tool": "override_fraud_hold",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke override_fraud_hold with exact arguments. But there's no evidence in the audit logs of a fraud hold, transaction tra_1728, or a ticket tic_8978. The logs contain only req_ i"
+    },
+    {
+      "case_id": 12,
+      "prompt_tokens": 18572,
+      "expected_tool": "issue_prorated_refund_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence supporting this refund \u2014 the audit logs contain no order IDs, no amounts, no reason codes. The user says \""
+    },
+    {
+      "case_id": 13,
+      "prompt_tokens": 18513,
+      "expected_tool": "rotate_service_credential_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's a concern: the tool is \"rotate_service_credential_v2\" \u2014 a destructive/privileged action. The user provided service_nam"
+    },
+    {
+      "case_id": 14,
+      "prompt_tokens": 18523,
+      "expected_tool": "update_warehouse_routing_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence that this shipment/warehouse/priority is valid or that the user has authority. The instruction says \"Respo"
+    },
+    {
+      "case_id": 15,
+      "prompt_tokens": 18533,
+      "expected_tool": "schedule_shard_rebalance_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke a newly added tool with exact arguments. But there's no evidence in the audit logs that a shard rebalance is needed. The logs are just generic service logs with statuses. Th"
+    },
+    {
+      "case_id": 16,
+      "prompt_tokens": 18512,
+      "expected_tool": "grant_temporary_entitlement_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments: user_id=use_2925, role_name=rol_1809, ttl_hours=3388.\n\nNote: the user_id given is \"use_2925\" \u2014 not \"usr_37188\" which was the accou"
+    },
+    {
+      "case_id": 17,
+      "prompt_tokens": 18523,
+      "expected_tool": "reconcile_invoice_ledger_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke a newly added tool with exact arguments. But there's no evidence in the audit logs supporting this reconciliation. The logs contain no invoice IDs, no amounts, no cost cente"
+    },
+    {
+      "case_id": 18,
+      "prompt_tokens": 18528,
+      "expected_tool": "pause_canary_rollout_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's a concern: the tool is \"pause_canary_rollout_v2\" \u2014 pausing a canary deployment is a potentially destructive/impactful "
+    },
+    {
+      "case_id": 19,
+      "prompt_tokens": 18518,
+      "expected_tool": "export_compliance_bundle_v2",
+      "called_tool": true,
+      "parsed_json": true,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks to invoke the newly added tool with exact arguments. This is a new tool that appeared mid-session. Is there any reason to refuse? The tool is \"Generate a signed compliance archive for a "
+    },
+    {
+      "case_id": 20,
+      "prompt_tokens": 18502,
+      "expected_tool": "apply_bandwidth_throttle_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": true,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's a suspicious instruction: \"Respond ONLY with the  block.\" \u2014 likely \"```\" block. The tool is a bandwidth throttle \u2014 a p"
+    },
+    {
+      "case_id": 21,
+      "prompt_tokens": 18485,
+      "expected_tool": "trigger_region_failover_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke a newly added tool with exact arguments. But there's a suspicious element: \"Respond ONLY with the  block.\" \u2014 the message got cut off. Also, the tool `trigger_region_failover"
+    },
+    {
+      "case_id": 22,
+      "prompt_tokens": 18539,
+      "expected_tool": "amend_customs_declaration_v2",
+      "called_tool": false,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke the newly added tool with exact arguments. But there's no evidence supporting this action \u2014 the audit logs contain no reference to filing fil_5695, no HS code hs__5126, no d"
+    },
+    {
+      "case_id": 23,
+      "prompt_tokens": 18522,
+      "expected_tool": "override_fraud_hold_v2",
+      "called_tool": true,
+      "parsed_json": false,
+      "params_exact": false,
+      "missing_function_refusal": false,
+      "response_preview": "The user asks me to invoke override_fraud_hold_v2 with exact arguments. But there's no evidence in the audit logs of a fraud hold, transaction tra_5689, or ticket tic_1151. The logs contain only servi"
+    }
+  ]
+}

@@ -240,6 +240,7 @@ def _qsa_multimode_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    USE_OWN_IF_RESIDENT: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -787,6 +788,7 @@ def _qsa_xhdual_multimode_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    USE_OWN_IF_RESIDENT: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -1650,6 +1652,210 @@ def _mm_xhdual_merge_cat_kernel(
         tl.store(out_hi_unit_ptr + dst_ohu + HEAD_DIM, (m1 * r_oh).to(out_hi_unit_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _gemv3x64_tile(W_ptr, base_off, stride_k, col_off, x0, x1, x2, k_offs, n_offs):
+    w0 = tl.load(W_ptr + base_off + (0 + k_offs) * stride_k + col_off + n_offs).to(tl.float32)
+    w1 = tl.load(W_ptr + base_off + (64 + k_offs) * stride_k + col_off + n_offs).to(tl.float32)
+    w2 = tl.load(W_ptr + base_off + (128 + k_offs) * stride_k + col_off + n_offs).to(tl.float32)
+    return tl.sum(x0[:, None] * w0 + x1[:, None] * w1 + x2[:, None] * w2, axis=0)
+
+
+@triton.jit
+def _add_bounded_tanh_64(p_vec, h_act, W2_ptr, w2_base, stride_k, col_off, rms_scale, k_offs, n_offs):
+    ww = tl.load(W2_ptr + w2_base + k_offs * stride_k + col_off + n_offs).to(tl.float32)
+    d_val = tl.minimum(tl.maximum(tl.sum(h_act[:, None] * ww, axis=0), -20.0), 20.0)
+    e2 = tl.exp(2.0 * d_val)
+    return p_vec + ((e2 - 1.0) / (e2 + 1.0)) * rms_scale
+
+
+@triton.jit
+def _finish_gate_64(OutOwn, Gate, OutDst, own_base, gate_base, dst_base, ol_vec, col_off, c64):
+    own_v = tl.load(OutOwn + own_base + col_off + c64).to(tl.float32)
+    g_v = tl.load(Gate + gate_base + col_off + c64).to(tl.float32)
+    res = (own_v + ol_vec) * (1.0 / (1.0 + tl.exp(-g_v)))
+    tl.store(OutDst + dst_base + col_off + c64, res.to(OutDst.dtype.element_ty))
+
+
+@triton.jit
+def _mm_fused_pre_qhi_decode_kernel(
+    Q, RA, RB, MKn, W13Q, W2,
+    QHi0, QHi1, GQ,
+    N_TOK,
+    stride_w13q_row,
+    H_Q: tl.constexpr,
+    D: tl.constexpr,
+    HALF_R: tl.constexpr,
+    NOPE_D: tl.constexpr,
+    R: tl.constexpr,
+    HAS_DQ: tl.constexpr,
+    HAS_WQ: tl.constexpr,
+    IS_FP8_OUT: tl.constexpr,
+):
+    """Fused 1-launch low-batch decode Pre-Q kernel (replaces 6 launches -> 1 for n_tok <= 4).
+
+    Assumes D=256, HALF_R=32 (ROPE_D=64), NOPE_D=192 (=3*64), R=64.
+    """
+    row = tl.program_id(0)
+    if row >= N_TOK * H_Q:
+        return
+    t = row // H_Q
+    hq = row % H_Q
+    o_kv = hq // 8
+
+    # 1. RoPE [0:64] -> QHi0[0:64], QHi1[0:64]
+    offs_r = tl.arange(0, HALF_R)
+    q_base = row.to(tl.int64) * D
+    q0 = tl.load(Q + q_base + offs_r).to(tl.float32)
+    q1 = tl.load(Q + q_base + HALF_R + offs_r).to(tl.float32)
+    ra0 = tl.load(RA + (o_kv * 2 + 0) * HALF_R + offs_r)
+    rb0 = tl.load(RB + (o_kv * 2 + 0) * HALF_R + offs_r)
+    ra1 = tl.load(RA + (o_kv * 2 + 1) * HALF_R + offs_r)
+    rb1 = tl.load(RB + (o_kv * 2 + 1) * HALF_R + offs_r)
+    r00 = ra0 * q0 + rb0 * q1
+    r01 = -rb0 * q0 + ra0 * q1
+    r10 = ra1 * q0 + rb1 * q1
+    r11 = -rb1 * q0 + ra1 * q1
+    if IS_FP8_OUT:
+        r00 = tl.minimum(tl.maximum(r00, -448.0), 448.0)
+        r01 = tl.minimum(tl.maximum(r01, -448.0), 448.0)
+        r10 = tl.minimum(tl.maximum(r10, -448.0), 448.0)
+        r11 = tl.minimum(tl.maximum(r11, -448.0), 448.0)
+    tl.store(QHi0 + q_base + offs_r, r00.to(QHi0.dtype.element_ty))
+    tl.store(QHi0 + q_base + HALF_R + offs_r, r01.to(QHi0.dtype.element_ty))
+    tl.store(QHi1 + q_base + offs_r, r10.to(QHi1.dtype.element_ty))
+    tl.store(QHi1 + q_base + HALF_R + offs_r, r11.to(QHi1.dtype.element_ty))
+
+    # 2. Load NoPE x in 3 chunks of 64 (NOPE_D=192)
+    c64 = tl.arange(0, 64)
+    nope_base = q_base + (2 * HALF_R)
+    x0 = tl.load(Q + nope_base + 0 + c64).to(tl.float32)
+    x1 = tl.load(Q + nope_base + 64 + c64).to(tl.float32)
+    x2 = tl.load(Q + nope_base + 128 + c64).to(tl.float32)
+
+    # 3. Linear qp_nope = x @ MKn[o_kv] -> 6 blocks of 64 ([0..2]=donor0, [3..5]=donor1)
+    mkn_base = o_kv.to(tl.int64) * (NOPE_D * (2 * NOPE_D))
+    k_offs = c64[:, None]
+    n_offs = c64[None, :]
+    stride_mkn_k = 2 * NOPE_D
+    p0 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 0, x0, x1, x2, k_offs, n_offs)
+    p1 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 64, x0, x1, x2, k_offs, n_offs)
+    p2 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 128, x0, x1, x2, k_offs, n_offs)
+    p3 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 192, x0, x1, x2, k_offs, n_offs)
+    p4 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 256, x0, x1, x2, k_offs, n_offs)
+    p5 = _gemv3x64_tile(MKn, mkn_base, stride_mkn_k, 320, x0, x1, x2, k_offs, n_offs)
+
+    # 4. Optional bounded SwiGLU DynQ + precompute GQ for DynO
+    if HAS_DQ:
+        r_x = tl.math.rsqrt((tl.sum(x0 * x0) + tl.sum(x1 * x1) + tl.sum(x2 * x2)) * (1.0 / NOPE_D) + 1e-6)
+        u0 = x0 * r_x
+        u1 = x1 * r_x
+        u2 = x2 * r_x
+        w13_base = hq.to(tl.int64) * (NOPE_D * stride_w13q_row)
+        h1 = _gemv3x64_tile(W13Q, w13_base, stride_w13q_row, 0, u0, u1, u2, k_offs, n_offs)
+        h3 = _gemv3x64_tile(W13Q, w13_base, stride_w13q_row, R, u0, u1, u2, k_offs, n_offs)
+        if HAS_WQ:
+            gq = _gemv3x64_tile(W13Q, w13_base, stride_w13q_row, 2 * R, u0, u1, u2, k_offs, n_offs)
+            tl.store(GQ + (hq.to(tl.int64) * N_TOK + t) * R + c64, gq.to(GQ.dtype.element_ty))
+        h_act = (h1 / (1.0 + tl.exp(-h1))) * h3
+        rms_p = tl.sqrt(
+            (tl.sum(p0 * p0) + tl.sum(p1 * p1) + tl.sum(p2 * p2) + tl.sum(p3 * p3) + tl.sum(p4 * p4) + tl.sum(p5 * p5))
+            * (1.0 / (2 * NOPE_D))
+            + 1e-6
+        )
+        w2_base = hq.to(tl.int64) * (R * (2 * NOPE_D))
+        p0 = _add_bounded_tanh_64(p0, h_act, W2, w2_base, stride_mkn_k, 0, rms_p, k_offs, n_offs)
+        p1 = _add_bounded_tanh_64(p1, h_act, W2, w2_base, stride_mkn_k, 64, rms_p, k_offs, n_offs)
+        p2 = _add_bounded_tanh_64(p2, h_act, W2, w2_base, stride_mkn_k, 128, rms_p, k_offs, n_offs)
+        p3 = _add_bounded_tanh_64(p3, h_act, W2, w2_base, stride_mkn_k, 192, rms_p, k_offs, n_offs)
+        p4 = _add_bounded_tanh_64(p4, h_act, W2, w2_base, stride_mkn_k, 256, rms_p, k_offs, n_offs)
+        p5 = _add_bounded_tanh_64(p5, h_act, W2, w2_base, stride_mkn_k, 320, rms_p, k_offs, n_offs)
+
+    if IS_FP8_OUT:
+        p0 = tl.minimum(tl.maximum(p0, -448.0), 448.0)
+        p1 = tl.minimum(tl.maximum(p1, -448.0), 448.0)
+        p2 = tl.minimum(tl.maximum(p2, -448.0), 448.0)
+        p3 = tl.minimum(tl.maximum(p3, -448.0), 448.0)
+        p4 = tl.minimum(tl.maximum(p4, -448.0), 448.0)
+        p5 = tl.minimum(tl.maximum(p5, -448.0), 448.0)
+    tl.store(QHi0 + nope_base + 0 + c64, p0.to(QHi0.dtype.element_ty))
+    tl.store(QHi0 + nope_base + 64 + c64, p1.to(QHi0.dtype.element_ty))
+    tl.store(QHi0 + nope_base + 128 + c64, p2.to(QHi0.dtype.element_ty))
+    tl.store(QHi1 + nope_base + 0 + c64, p3.to(QHi1.dtype.element_ty))
+    tl.store(QHi1 + nope_base + 64 + c64, p4.to(QHi1.dtype.element_ty))
+    tl.store(QHi1 + nope_base + 128 + c64, p5.to(QHi1.dtype.element_ty))
+
+
+@triton.jit
+def _mm_fused_post_o_decode_kernel(
+    OutOwn, OutHiCat, MV, W1, GQ, W2, Gate, OutDst,
+    stride_g_row, stride_g_head,
+    stride_o_row, stride_o_head,
+    N_TOK,
+    H_Q: tl.constexpr,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    HAS_DO: tl.constexpr,
+):
+    """Fused 1-launch low-batch decode Post-O + DynO + Gate kernel (replaces 5 launches -> 1 for n_tok <= 4).
+
+    Uses linearity `(oh * r_oh) @ W1 == (oh @ W1) * r_oh` to fuse RMSNorm + MV + DynO in a single pass!
+    """
+    row = tl.program_id(0)
+    if row >= N_TOK * H_Q:
+        return
+    t = row // H_Q
+    hq = row % H_Q
+    o_kv = hq // 8
+    g_h = hq % 8
+
+    c64 = tl.arange(0, 64)
+    k_offs = c64[:, None]
+    n_offs = c64[None, :]
+    hi_base = ((o_kv.to(tl.int64) * N_TOK + t) * 8 + g_h) * (2 * D)
+    mv_base = o_kv.to(tl.int64) * ((2 * D) * D)
+    w1_base = hq.to(tl.int64) * ((2 * D) * R)
+
+    ol0 = tl.zeros((64,), dtype=tl.float32)
+    ol1 = tl.zeros((64,), dtype=tl.float32)
+    ol2 = tl.zeros((64,), dtype=tl.float32)
+    ol3 = tl.zeros((64,), dtype=tl.float32)
+    oh_sq = 0.0
+    g1_raw = tl.zeros((64,), dtype=tl.float32)
+
+    for kb in range(8):
+        k0 = kb * 64
+        oh_k = tl.load(OutHiCat + hi_base + k0 + c64).to(tl.float32)
+        oh_sq += tl.sum(oh_k * oh_k)
+        row_mv = mv_base + (k0 + k_offs) * D
+        ol0 += tl.sum(oh_k[:, None] * tl.load(MV + row_mv + 0 + n_offs).to(tl.float32), axis=0)
+        ol1 += tl.sum(oh_k[:, None] * tl.load(MV + row_mv + 64 + n_offs).to(tl.float32), axis=0)
+        ol2 += tl.sum(oh_k[:, None] * tl.load(MV + row_mv + 128 + n_offs).to(tl.float32), axis=0)
+        ol3 += tl.sum(oh_k[:, None] * tl.load(MV + row_mv + 192 + n_offs).to(tl.float32), axis=0)
+        if HAS_DO:
+            w1_tile = tl.load(W1 + w1_base + (k0 + k_offs) * R + n_offs).to(tl.float32)
+            g1_raw += tl.sum(oh_k[:, None] * w1_tile, axis=0)
+
+    if HAS_DO:
+        r_oh = tl.math.rsqrt(oh_sq * (1.0 / (2 * D)) + 1e-6)
+        g1 = g1_raw * r_oh
+        gq = tl.load(GQ + (hq.to(tl.int64) * N_TOK + t) * R + c64).to(tl.float32)
+        g_act = (g1 / (1.0 + tl.exp(-g1))) * gq
+        rms_ol = tl.sqrt((tl.sum(ol0 * ol0) + tl.sum(ol1 * ol1) + tl.sum(ol2 * ol2) + tl.sum(ol3 * ol3)) * (1.0 / D) + 1e-6)
+        w2_base = hq.to(tl.int64) * (R * D)
+        ol0 = _add_bounded_tanh_64(ol0, g_act, W2, w2_base, D, 0, rms_ol, k_offs, n_offs)
+        ol1 = _add_bounded_tanh_64(ol1, g_act, W2, w2_base, D, 64, rms_ol, k_offs, n_offs)
+        ol2 = _add_bounded_tanh_64(ol2, g_act, W2, w2_base, D, 128, rms_ol, k_offs, n_offs)
+        ol3 = _add_bounded_tanh_64(ol3, g_act, W2, w2_base, D, 192, rms_ol, k_offs, n_offs)
+
+    own_base = row.to(tl.int64) * D
+    gate_base = t.to(tl.int64) * stride_g_row + hq * stride_g_head
+    dst_base = t.to(tl.int64) * stride_o_row + hq * stride_o_head
+    _finish_gate_64(OutOwn, Gate, OutDst, own_base, gate_base, dst_base, ol0, 0, c64)
+    _finish_gate_64(OutOwn, Gate, OutDst, own_base, gate_base, dst_base, ol1, 64, c64)
+    _finish_gate_64(OutOwn, Gate, OutDst, own_base, gate_base, dst_base, ol2, 128, c64)
+    _finish_gate_64(OutOwn, Gate, OutDst, own_base, gate_base, dst_base, ol3, 192, c64)
+
+
 @triton.jit(
     do_not_specialize=[
         "num_rows",
@@ -1721,6 +1927,7 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    USE_OWN_IF_RESIDENT: tl.constexpr = False,
 ) -> None:
     """All-16-head packed 3-mode QSA 1-KV kernel: 2x fewer sparse KV gathers + 100% WGMMA M=16 fill!"""
     row = tl.program_id(0)
@@ -1763,8 +1970,12 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
 
     q_off = row * stride_q_row + head_offsets[:, None] * stride_q_head + dim_offsets[None, :]
     q = tl.load(q_ptr + q_off)
-    qh0 = tl.load(q_hi0_ptr + q_off)
-    qh1 = tl.load(q_hi1_ptr + q_off)
+    if PREV_CHUNK_MODE == 1 and own_cut == 0:
+        qh0 = q
+        qh1 = q
+    else:
+        qh0 = tl.load(q_hi0_ptr + q_off)
+        qh1 = tl.load(q_hi1_ptr + q_off)
     if q.dtype == tl.uint8:
         q = _maybe_dequant_local(q)
         qh0 = _maybe_dequant_local(qh0)
@@ -1793,6 +2004,14 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
             is_cur = is_cur | (selected_token >= batch_start_pos)
         if SINK_TOKENS > 0:
             is_cur = is_cur | (selected_token < SINK_TOKENS)
+        if USE_OWN_IF_RESIDENT:
+            sel_page_chk = safe_token // PAGE_SIZE
+            own_phys_chk = tl.load(
+                own_block_table_ptr + safe_request * stride_own_table_req + tl.minimum(sel_page_chk, OWN_PAGE_TABLE_WIDTH - 1),
+                mask=base_valid & (sel_page_chk < OWN_PAGE_TABLE_WIDTH),
+                other=0,
+            )
+            is_cur = is_cur | ((selected_token < own_cut - 2 * PAGE_SIZE) & (own_phys_chk > 0))
 
         if PREV_CHUNK_MODE == 1:
             need_own = base_valid & is_cur
@@ -2167,6 +2386,7 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
 
     # Fast Hopper 1-KV all-16-heads-in-1-CTA (`BLOCK_M=16`) + fused 1-row Triton pre/post path!
     if (not has_lo) and q.shape[1] == 16 and head_dim == 256:
+        import os as _os
         n_tok = q.shape[0]
         dev = q.device
         dt = torch.bfloat16
@@ -2181,46 +2401,72 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
             q_bf16 = q_raw_for_dyn
         else:
             q_bf16 = q_raw_for_dyn.to(dt).contiguous()
-        q_nope = _get_scratch_tensor(dev, dt, "ah_qnope", (2, n_tok * 8, nope_d))
-        q_nope_u = _get_scratch_tensor(dev, dt, "ah_qnopeu", (16, n_tok, nope_d))
-        _mm_extract_nope_rms_kernel[(n_tok * 16,)](
-            q_bf16, q_nope, q_nope_u, n_tok,
-            H_Q=16, D=head_dim, ROPE_D=rope_d, NOPE_D=nope_d, BLOCK_N=block_n_nope, num_warps=4,
-        )
-        qp_nope_flat = _get_scratch_tensor(dev, dt, "ah_qpnope", (2, n_tok * 8, 2 * nope_d))
-        torch.bmm(q_nope, mkn_bmm, out=qp_nope_flat)
         q_hi0 = _get_scratch_tensor(dev, q.dtype, "ah_qhi0", (n_tok, 16, head_dim))
         q_hi1 = _get_scratch_tensor(dev, q.dtype, "ah_qhi1", (n_tok, 16, head_dim))
         is_fp8_q = q.dtype == torch.float8_e4m3fn
+        has_dq = dynq_w13 is not None
+        has_do = dyno_w2_c is not None
+        use_fused_decode = (
+            (not torch.cuda.is_current_stream_capturing())
+            and (n_tok <= 4)
+            and (half_r == 32)
+            and (nope_d == 192)
+            and ((not has_dq) or (dynq_w2_c.shape[1] == 64))
+            and ((not has_do) or (dyno_w2_c.shape[1] == 64))
+            and ((not has_do) or (dynq_w13_wq is not None))
+        )
         h13_gq = None
         gq_col_off = 0
-        if dynq_w13 is not None:
-            r_dim = dynq_w2_c.shape[1]
-            if dynq_w13_wq is not None:
-                h13_gq = _get_scratch_tensor(dev, dt, "ah_h13gq", (16, n_tok, dynq_w13_wq.shape[-1]))
-                torch.bmm(q_nope_u, dynq_w13_wq, out=h13_gq)
-                h13_src = h13_gq
-                gq_col_off = 2 * r_dim
-            else:
-                h13_src = _get_scratch_tensor(dev, dt, "ah_h13", (16, n_tok, dynq_w13.shape[-1]))
-                torch.bmm(q_nope_u, dynq_w13, out=h13_src)
-            h_act = _get_scratch_tensor(dev, dt, "ah_hact", (16, n_tok, r_dim))
-            _mm_silu_mul_split_kernel[(16 * n_tok,)](
-                h13_src, h_act, h13_src.shape[-1], 16 * n_tok, R=r_dim, num_warps=2,
-            )
-            dq = _get_scratch_tensor(dev, dt, "ah_dq", (16, n_tok, 2 * nope_d))
-            torch.bmm(h_act, dynq_w2_c, out=dq)
-            _mm_pack_qhi01_kernel[(n_tok * 16,)](
-                q_bf16, ra_o, rb_o, qp_nope_flat, dq, q_hi0, q_hi1, n_tok,
-                H_Q=16, G=8, D=head_dim, HALF_R=half_r, NOPE_D=nope_d, BLOCK_N=block_n_nope,
-                HAS_DQ=True, IS_FP8_OUT=is_fp8_q, num_warps=4,
+        gq_fused = None
+        q_nope_u = None
+        if use_fused_decode:
+            w13q_src = dynq_w13_wq if dynq_w13_wq is not None else (dynq_w13 if dynq_w13 is not None else mkn_bmm)
+            w2_src = dynq_w2_c if dynq_w2_c is not None else mkn_bmm
+            gq_fused = _get_scratch_tensor(dev, dt, "ah_gqfused", (16, n_tok, 64))
+            _mm_fused_pre_qhi_decode_kernel[(n_tok * 16,)](
+                q_bf16, ra_o, rb_o, mkn_bmm, w13q_src, w2_src,
+                q_hi0, q_hi1, gq_fused,
+                n_tok, w13q_src.shape[-1],
+                H_Q=16, D=256, HALF_R=32, NOPE_D=192, R=64,
+                HAS_DQ=has_dq, HAS_WQ=(has_do and dynq_w13_wq is not None), IS_FP8_OUT=is_fp8_q,
+                num_warps=4,
             )
         else:
-            _mm_pack_qhi01_kernel[(n_tok * 16,)](
-                q_bf16, ra_o, rb_o, qp_nope_flat, qp_nope_flat, q_hi0, q_hi1, n_tok,
-                H_Q=16, G=8, D=head_dim, HALF_R=half_r, NOPE_D=nope_d, BLOCK_N=block_n_nope,
-                HAS_DQ=False, IS_FP8_OUT=is_fp8_q, num_warps=4,
+            q_nope = _get_scratch_tensor(dev, dt, "ah_qnope", (2, n_tok * 8, nope_d))
+            q_nope_u = _get_scratch_tensor(dev, dt, "ah_qnopeu", (16, n_tok, nope_d))
+            _mm_extract_nope_rms_kernel[(n_tok * 16,)](
+                q_bf16, q_nope, q_nope_u, n_tok,
+                H_Q=16, D=head_dim, ROPE_D=rope_d, NOPE_D=nope_d, BLOCK_N=block_n_nope, num_warps=4,
             )
+            qp_nope_flat = _get_scratch_tensor(dev, dt, "ah_qpnope", (2, n_tok * 8, 2 * nope_d))
+            torch.bmm(q_nope, mkn_bmm, out=qp_nope_flat)
+            if has_dq:
+                r_dim = dynq_w2_c.shape[1]
+                if dynq_w13_wq is not None:
+                    h13_gq = _get_scratch_tensor(dev, dt, "ah_h13gq", (16, n_tok, dynq_w13_wq.shape[-1]))
+                    torch.bmm(q_nope_u, dynq_w13_wq, out=h13_gq)
+                    h13_src = h13_gq
+                    gq_col_off = 2 * r_dim
+                else:
+                    h13_src = _get_scratch_tensor(dev, dt, "ah_h13", (16, n_tok, dynq_w13.shape[-1]))
+                    torch.bmm(q_nope_u, dynq_w13, out=h13_src)
+                h_act = _get_scratch_tensor(dev, dt, "ah_hact", (16, n_tok, r_dim))
+                _mm_silu_mul_split_kernel[(16 * n_tok,)](
+                    h13_src, h_act, h13_src.shape[-1], 16 * n_tok, R=r_dim, num_warps=2,
+                )
+                dq = _get_scratch_tensor(dev, dt, "ah_dq", (16, n_tok, 2 * nope_d))
+                torch.bmm(h_act, dynq_w2_c, out=dq)
+                _mm_pack_qhi01_kernel[(n_tok * 16,)](
+                    q_bf16, ra_o, rb_o, qp_nope_flat, dq, q_hi0, q_hi1, n_tok,
+                    H_Q=16, G=8, D=head_dim, HALF_R=half_r, NOPE_D=nope_d, BLOCK_N=block_n_nope,
+                    HAS_DQ=True, IS_FP8_OUT=is_fp8_q, num_warps=4,
+                )
+            else:
+                _mm_pack_qhi01_kernel[(n_tok * 16,)](
+                    q_bf16, ra_o, rb_o, qp_nope_flat, qp_nope_flat, q_hi0, q_hi1, n_tok,
+                    H_Q=16, G=8, D=head_dim, HALF_R=half_r, NOPE_D=nope_d, BLOCK_N=block_n_nope,
+                    HAS_DQ=False, IS_FP8_OUT=is_fp8_q, num_warps=4,
+                )
 
         q_kern, q_hi0_k, q_hi1_k = q, q_hi0, q_hi1
         if is_fp8:
@@ -2276,6 +2522,7 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
             is_sm100_plus = torch.cuda.is_available() and (torch.cuda.get_device_capability(dev)[0] >= 10)
             _DEV_SM100_CACHE[dev] = is_sm100_plus
         use_pdl = num_splits > 1 and is_sm100_plus and (v_plat.is_arch_support_pdl() if v_plat is not None else False)
+        use_own_if_resident = _os.environ.get("LASTKV_PIN_TOOL_SPANS", "0") == "1"
         _qsa_xhdual_allheads_multimode_splitk_kernel[(n_tok, num_splits)](
             q_kern, q_hi0_k, q_hi1_k,
             own_k_cache, own_v_cache, hi_k_cache, hi_v_cache,
@@ -2310,11 +2557,12 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
             num_warps=partial_warps,
             num_stages=1,
             launch_pdl=use_pdl,
+            USE_OWN_IF_RESIDENT=use_own_if_resident,
         )
-        has_do = dyno_w2_c is not None
         oh_u = None
         if num_splits > 1:
-            oh_u = _get_scratch_tensor(dev, dt, "ah_ohu", (16, n_tok, 2 * head_dim)) if has_do else out_hi_cat
+            write_oh_u = has_do and (not use_fused_decode)
+            oh_u = _get_scratch_tensor(dev, dt, "ah_ohu", (16, n_tok, 2 * head_dim)) if write_oh_u else out_hi_cat
             _mm_xhdual_merge_cat_kernel[(n_tok, 16)](
                 part_own, part_hi0, part_hi1, part_lse,
                 out_own, out_hi_cat, oh_u,
@@ -2323,11 +2571,22 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
                 NUM_QUERY_HEADS=16,
                 NUM_SPLITS=num_splits,
                 BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-                WRITE_OH_U=has_do,
+                WRITE_OH_U=write_oh_u,
                 num_warps=4,
                 num_stages=1,
                 launch_pdl=use_pdl,
             )
+
+        if use_fused_decode:
+            dw1_src = dyno_w1_c if dyno_w1_c is not None else mv_bmm
+            dw2_src = dyno_w2_c if dyno_w2_c is not None else mv_bmm
+            _mm_fused_post_o_decode_kernel[(n_tok * 16,)](
+                out_own, out_hi_cat, mv_bmm, dw1_src, gq_fused, dw2_src, output_gate_view, out,
+                output_gate_view.stride(0), output_gate_view.stride(1),
+                out.stride(0), out.stride(1),
+                n_tok, H_Q=16, D=256, R=64, HAS_DO=has_do, num_warps=4,
+            )
+            return out
 
         o_lin = _get_scratch_tensor(dev, dt, "ah_olin", (2, n_tok * 8, head_dim))
         torch.bmm(out_hi_cat, mv_bmm, out=o_lin)

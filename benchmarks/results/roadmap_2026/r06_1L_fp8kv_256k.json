@@ -1,0 +1,22 @@
+{
+  "suite": "b1_extreme",
+  "model": "ZefanCai/LastKV-Qwen4-Preview",
+  "results": [
+    {
+      "suite": "b1_extreme",
+      "model": "ZefanCai/LastKV-Qwen4-Preview",
+      "prompt_len": 262144,
+      "oom_or_unsupported": false,
+      "ttft_s": 14.614,
+      "preemption_recovery_s": 12.093,
+      "decode_itl": {
+        "p50_ms": 8.44,
+        "p95_ms": 8.58,
+        "p99_ms": 8.74,
+        "max_ms": 8.74,
+        "mean_ms": 8.2
+      },
+      "decode_tok_s": 121.95
+    }
+  ]
+}

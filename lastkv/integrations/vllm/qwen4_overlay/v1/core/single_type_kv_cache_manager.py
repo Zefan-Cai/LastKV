@@ -1172,7 +1172,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
         sink_blocks = cdiv(params.sink_len, block_size) if params.sink_len > 0 else 0
-        return cdiv(num_tokens, block_size) + 1 + sink_blocks
+        import os as _os
+        pin_blocks = 2 if _os.environ.get("LASTKV_PIN_TOOL_SPANS", "0") == "1" else 0
+        return cdiv(num_tokens, block_size) + 1 + sink_blocks + pin_blocks
 
     @classmethod
     def max_allocated_blocks_per_request(
@@ -1196,6 +1198,25 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
         self.sink_len = int(params.sink_len)
+        # R01: optional per-request pinned logical block indices (e.g., mid-turn <tools> spans)
+        self.pinned_blocks_by_req: dict[str, set[int]] = {}
+
+    def pin_request_blocks(self, request_id: str, block_indices: Iterable[int], max_pinned_blocks: int = 2) -> None:
+        """Pin up to ``max_pinned_blocks`` logical block indices for ``request_id`` against sliding-window eviction."""
+        ids = sorted({int(b) for b in block_indices if int(b) >= 0})
+        if max_pinned_blocks > 0 and len(ids) > max_pinned_blocks:
+            ids = ids[-max_pinned_blocks:]
+        if ids:
+            self.pinned_blocks_by_req[request_id] = set(ids)
+        else:
+            self.pinned_blocks_by_req.pop(request_id, None)
+
+    def clear_pinned_blocks(self, request_id: str) -> None:
+        self.pinned_blocks_by_req.pop(request_id, None)
+
+    def free(self, request_id: str) -> None:
+        self.pinned_blocks_by_req.pop(request_id, None)
+        super().free(request_id)
 
     def remove_skipped_blocks(
         self,
@@ -1203,7 +1224,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
-        if self.sink_len <= 0:
+        pinned = self.pinned_blocks_by_req.get(request_id)
+        if self.sink_len <= 0 and not pinned:
             super().remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
@@ -1214,9 +1236,23 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             return
         blocks = self.req_to_blocks[request_id]
         num_skipped_blocks = min(num_skipped_tokens // self.block_size, len(blocks))
-        sink_blocks = cdiv(self.sink_len, self.block_size)
-        if num_skipped_blocks > sink_blocks:
+        sink_blocks = cdiv(self.sink_len, self.block_size) if self.sink_len > 0 else 0
+        if num_skipped_blocks <= sink_blocks:
+            return
+        if not pinned:
             self._remove_blocks_in_range(request_id, sink_blocks, num_skipped_blocks)
+            return
+        # Evict contiguous non-pinned subranges in [sink_blocks, num_skipped_blocks)
+        seg_start = None
+        for b_idx in range(sink_blocks, num_skipped_blocks):
+            if b_idx in pinned:
+                if seg_start is not None:
+                    self._remove_blocks_in_range(request_id, seg_start, b_idx)
+                    seg_start = None
+            elif seg_start is None:
+                seg_start = b_idx
+        if seg_start is not None:
+            self._remove_blocks_in_range(request_id, seg_start, num_skipped_blocks)
 
     @classmethod
     def find_longest_cache_hit(

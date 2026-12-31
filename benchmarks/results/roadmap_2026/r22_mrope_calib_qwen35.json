@@ -1,0 +1,12 @@
+{
+  "model_path": "LastKV-Qwen3.5-4B-Preview",
+  "seq_len": 16384,
+  "num_frames": 1024,
+  "trainable_adapter_params": 12044032,
+  "steps": 12,
+  "init_loss": 0.090534,
+  "final_loss": 0.063265,
+  "init_deep_cos": 0.99509,
+  "final_deep_cos": 0.99658,
+  "elapsed_s": 36.27
+}

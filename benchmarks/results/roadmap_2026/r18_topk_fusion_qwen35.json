@@ -1,0 +1,55 @@
+{
+  "ablation": "R18_R21_TopK_Gated_1Slot_KV_Fusion",
+  "pure_last_1L": {
+    "mode": "pure_last_1L",
+    "source_layers": [
+      23
+    ],
+    "extra_kv_bytes_per_token": 0,
+    "init_mse": 0.602256,
+    "final_mse": 0.076343,
+    "mean_cosine_sim": 0.85755,
+    "gate_weights": null,
+    "elapsed_s": 2.71
+  },
+  "topk_fused_1slot": {
+    "mode": "topk_fused_1slot",
+    "source_layers": [
+      15,
+      19,
+      23
+    ],
+    "extra_kv_bytes_per_token": 0,
+    "init_mse": 0.559552,
+    "final_mse": 0.067003,
+    "mean_cosine_sim": 0.8728,
+    "gate_weights": {
+      "k_weights_mean": [
+        0.063,
+        0.0635,
+        0.8735
+      ],
+      "v_weights_mean": [
+        0.047,
+        0.048,
+        0.9049
+      ]
+    },
+    "elapsed_s": 0.51
+  },
+  "mse_reduction_pct": 12.23,
+  "adaptive_chunk_demo": {
+    "total_tokens": 12288,
+    "num_chunks": 8,
+    "chunk_lengths": [
+      2048,
+      2048,
+      1024,
+      1024,
+      1024,
+      1024,
+      2048,
+      2048
+    ]
+  }
+}

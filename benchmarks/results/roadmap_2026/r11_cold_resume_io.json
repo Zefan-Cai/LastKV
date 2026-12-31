@@ -1,0 +1,221 @@
+{
+  "model": "LastKV-Qwen3.5-4B (24 GDN + 8 Full -> 1L [L23])",
+  "rows": [
+    {
+      "seq_len": 8192,
+      "quant_mode": "bf16",
+      "fullkv_8L": {
+        "file_mib": 280.0,
+        "kv_only_mib": 256.0,
+        "save_ms": 150.85,
+        "cold_read_ms": 106.87,
+        "est_mobile_ufs4_ms": 182.3,
+        "est_mobile_ufs3_ms": 781.3,
+        "bytes_verified": 293601280,
+        "checksum": 1.582
+      },
+      "lastkv_1L": {
+        "file_mib": 118.97,
+        "kv_only_mib": 94.97,
+        "save_ms": 69.07,
+        "cold_read_ms": 100.19,
+        "est_mobile_ufs4_ms": 77.5,
+        "est_mobile_ufs3_ms": 332.0,
+        "bytes_verified": 124751872,
+        "checksum": 3.2441
+      },
+      "file_size_reduction_x": 2.35,
+      "kv_only_reduction_x": 2.7,
+      "cold_read_speedup_x": 1.07
+    },
+    {
+      "seq_len": 32768,
+      "quant_mode": "bf16",
+      "fullkv_8L": {
+        "file_mib": 1048.0,
+        "kv_only_mib": 1024.0,
+        "save_ms": 601.07,
+        "cold_read_ms": 166.78,
+        "est_mobile_ufs4_ms": 682.3,
+        "est_mobile_ufs3_ms": 2924.1,
+        "bytes_verified": 1098907648,
+        "checksum": -1.2715
+      },
+      "lastkv_1L": {
+        "file_mib": 214.97,
+        "kv_only_mib": 190.97,
+        "save_ms": 103.02,
+        "cold_read_ms": 109.77,
+        "est_mobile_ufs4_ms": 140.0,
+        "est_mobile_ufs3_ms": 599.8,
+        "bytes_verified": 225415168,
+        "checksum": 1.5762
+      },
+      "file_size_reduction_x": 4.88,
+      "kv_only_reduction_x": 5.36,
+      "cold_read_speedup_x": 1.52
+    },
+    {
+      "seq_len": 65536,
+      "quant_mode": "bf16",
+      "fullkv_8L": {
+        "file_mib": 2072.0,
+        "kv_only_mib": 2048.0,
+        "save_ms": 972.98,
+        "cold_read_ms": 285.82,
+        "est_mobile_ufs4_ms": 1349.0,
+        "est_mobile_ufs3_ms": 5781.3,
+        "bytes_verified": 2172649472,
+        "checksum": -1.1816
+      },
+      "lastkv_1L": {
+        "file_mib": 342.97,
+        "kv_only_mib": 318.97,
+        "save_ms": 162.21,
+        "cold_read_ms": 128.14,
+        "est_mobile_ufs4_ms": 223.3,
+        "est_mobile_ufs3_ms": 957.0,
+        "bytes_verified": 359632896,
+        "checksum": -2.9756
+      },
+      "file_size_reduction_x": 6.04,
+      "kv_only_reduction_x": 6.42,
+      "cold_read_speedup_x": 2.23
+    },
+    {
+      "seq_len": 131072,
+      "quant_mode": "bf16",
+      "fullkv_8L": {
+        "file_mib": 4120.0,
+        "kv_only_mib": 4096.0,
+        "save_ms": 1937.26,
+        "cold_read_ms": 474.66,
+        "est_mobile_ufs4_ms": 2682.3,
+        "est_mobile_ufs3_ms": 11495.5,
+        "bytes_verified": 4320133120,
+        "checksum": 0.125
+      },
+      "lastkv_1L": {
+        "file_mib": 598.97,
+        "kv_only_mib": 574.97,
+        "save_ms": 309.25,
+        "cold_read_ms": 146.28,
+        "est_mobile_ufs4_ms": 390.0,
+        "est_mobile_ufs3_ms": 1671.2,
+        "bytes_verified": 628068352,
+        "checksum": 1.4985
+      },
+      "file_size_reduction_x": 6.88,
+      "kv_only_reduction_x": 7.12,
+      "cold_read_speedup_x": 3.24
+    },
+    {
+      "seq_len": 8192,
+      "quant_mode": "q4",
+      "fullkv_8L": {
+        "file_mib": 96.0,
+        "kv_only_mib": 72.0,
+        "save_ms": 68.98,
+        "cold_read_ms": 97.4,
+        "est_mobile_ufs4_ms": 62.5,
+        "est_mobile_ufs3_ms": 267.9,
+        "bytes_verified": 100663296,
+        "checksum": 379.2947
+      },
+      "lastkv_1L": {
+        "file_mib": 50.71,
+        "kv_only_mib": 26.71,
+        "save_ms": 35.02,
+        "cold_read_ms": 169.14,
+        "est_mobile_ufs4_ms": 33.0,
+        "est_mobile_ufs3_ms": 141.5,
+        "bytes_verified": 53174400,
+        "checksum": 627.9353
+      },
+      "file_size_reduction_x": 1.89,
+      "kv_only_reduction_x": 2.7,
+      "cold_read_speedup_x": 0.58
+    },
+    {
+      "seq_len": 32768,
+      "quant_mode": "q4",
+      "fullkv_8L": {
+        "file_mib": 312.0,
+        "kv_only_mib": 288.0,
+        "save_ms": 187.79,
+        "cold_read_ms": 121.62,
+        "est_mobile_ufs4_ms": 203.1,
+        "est_mobile_ufs3_ms": 870.5,
+        "bytes_verified": 327155712,
+        "checksum": 300.4937
+      },
+      "lastkv_1L": {
+        "file_mib": 77.71,
+        "kv_only_mib": 53.71,
+        "save_ms": 48.12,
+        "cold_read_ms": 171.83,
+        "est_mobile_ufs4_ms": 50.6,
+        "est_mobile_ufs3_ms": 216.8,
+        "bytes_verified": 81485952,
+        "checksum": 617.2046
+      },
+      "file_size_reduction_x": 4.01,
+      "kv_only_reduction_x": 5.36,
+      "cold_read_speedup_x": 0.71
+    },
+    {
+      "seq_len": 65536,
+      "quant_mode": "q4",
+      "fullkv_8L": {
+        "file_mib": 600.0,
+        "kv_only_mib": 576.0,
+        "save_ms": 356.48,
+        "cold_read_ms": 143.71,
+        "est_mobile_ufs4_ms": 390.6,
+        "est_mobile_ufs3_ms": 1674.1,
+        "bytes_verified": 629145600,
+        "checksum": 206.616
+      },
+      "lastkv_1L": {
+        "file_mib": 113.71,
+        "kv_only_mib": 89.71,
+        "save_ms": 74.31,
+        "cold_read_ms": 170.69,
+        "est_mobile_ufs4_ms": 74.0,
+        "est_mobile_ufs3_ms": 317.3,
+        "bytes_verified": 119234688,
+        "checksum": 629.2119
+      },
+      "file_size_reduction_x": 5.28,
+      "kv_only_reduction_x": 6.42,
+      "cold_read_speedup_x": 0.84
+    },
+    {
+      "seq_len": 131072,
+      "quant_mode": "q4",
+      "fullkv_8L": {
+        "file_mib": 1176.0,
+        "kv_only_mib": 1152.0,
+        "save_ms": 693.78,
+        "cold_read_ms": 195.88,
+        "est_mobile_ufs4_ms": 765.6,
+        "est_mobile_ufs3_ms": 3281.3,
+        "bytes_verified": 1233125376,
+        "checksum": 268.9028
+      },
+      "lastkv_1L": {
+        "file_mib": 185.71,
+        "kv_only_mib": 161.71,
+        "save_ms": 107.69,
+        "cold_read_ms": 180.17,
+        "est_mobile_ufs4_ms": 120.9,
+        "est_mobile_ufs3_ms": 518.2,
+        "bytes_verified": 194732160,
+        "checksum": 576.6907
+      },
+      "file_size_reduction_x": 6.33,
+      "kv_only_reduction_x": 7.12,
+      "cold_read_speedup_x": 1.09
+    }
+  ]
+}

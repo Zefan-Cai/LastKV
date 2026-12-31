@@ -18,6 +18,13 @@ if TYPE_CHECKING:
         RecurrentLastKVModel,
     )
     from lastkv.models.nvs_3d import LastKVNVSModel, NVSConfig, NVSModel, compute_rays
+    from lastkv.models.qwen3_5 import (
+        LastKVQwen3_5Config,
+        LastKVQwen3_5Model,
+        PartialRoPEDualSubspaceAdapter,
+        load_lastkv_qwen3_5,
+        retrofit_qwen3_5,
+    )
     from lastkv.models.video_h3 import H3_33B_CONFIG, LastKVH3Model
 
 _EXPORTS = {
@@ -40,6 +47,12 @@ _EXPORTS = {
     "LastKVRetrofittedCausalLM": "lastkv.models.hf_retrofit",
     "retrofit_hf_causal_lm": "lastkv.models.hf_retrofit",
     "load_lastkv_retrofitted": "lastkv.models.hf_retrofit",
+    # qwen3_5
+    "LastKVQwen3_5Config": "lastkv.models.qwen3_5",
+    "PartialRoPEDualSubspaceAdapter": "lastkv.models.qwen3_5",
+    "LastKVQwen3_5Model": "lastkv.models.qwen3_5",
+    "retrofit_qwen3_5": "lastkv.models.qwen3_5",
+    "load_lastkv_qwen3_5": "lastkv.models.qwen3_5",
 }
 
 __all__ = list(_EXPORTS)

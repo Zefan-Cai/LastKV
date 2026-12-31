@@ -1,0 +1,55 @@
+{
+  "case1_sliding_1c_basic": {
+    "file": "case1_sliding_1c_basic.safetensors",
+    "S": 52,
+    "C": 16,
+    "sink": 4,
+    "Hq": 8,
+    "Hkv": 2,
+    "D": 32
+  },
+  "case2_partial_rope_adapter": {
+    "file": "case2_partial_rope_adapter.safetensors",
+    "S": 52,
+    "C": 16,
+    "sink": 4,
+    "Hq": 8,
+    "Hkv": 2,
+    "D": 32,
+    "rotary_dim": 8,
+    "dyn_rank": 8
+  },
+  "case3_xhdual_qwen4_1kv": {
+    "file": "case3_xhdual_qwen4_1kv.safetensors",
+    "S": 52,
+    "C": 16,
+    "sink": 4,
+    "Hq": 8,
+    "Hkv": 2,
+    "D": 32,
+    "rotary_dim": 8
+  },
+  "case4_pinned_tool_spans": {
+    "file": "case4_pinned_tool_spans.safetensors",
+    "S": 52,
+    "C": 16,
+    "sink": 4,
+    "pinned_spans": [
+      [
+        18,
+        24
+      ]
+    ],
+    "Hq": 8,
+    "Hkv": 2,
+    "D": 32
+  },
+  "case5_unaligned_apc_decode": {
+    "file": "case5_unaligned_apc_decode.safetensors",
+    "S": 42,
+    "prefill_len": 38,
+    "decode_steps": 4,
+    "C": 16,
+    "sink": 4
+  }
+}

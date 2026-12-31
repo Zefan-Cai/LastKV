@@ -1,0 +1,57 @@
+{
+  "suite": "iso_slo",
+  "model": "Qwen4-NoSharing-FullKV",
+  "results": [
+    {
+      "suite": "iso_slo",
+      "model": "Qwen4-NoSharing-FullKV",
+      "prompt_len": 131072,
+      "load_s": 69.76,
+      "kv_cache_tokens": 249630,
+      "wall_hit_at": 1,
+      "max_concurrency_p99_le_60ms": 1,
+      "max_concurrency_p99_le_100ms": 1,
+      "rows": [
+        {
+          "prompt_len": 131072,
+          "b_requested": 1,
+          "b_active": 1,
+          "b_waiting": 0,
+          "hit_kv_wall": false,
+          "decode_tok_per_s": 142.99,
+          "step_ms": 6.99,
+          "itl": {
+            "p50_ms": 6.94,
+            "p95_ms": 7.24,
+            "p99_ms": 7.33,
+            "max_ms": 7.33,
+            "mean_ms": 6.99
+          }
+        },
+        {
+          "prompt_len": 131072,
+          "b_requested": 4,
+          "b_active": 1,
+          "b_waiting": 3,
+          "hit_kv_wall": true,
+          "decode_tok_per_s": 145.04,
+          "step_ms": 6.89,
+          "itl": {
+            "p50_ms": 6.84,
+            "p95_ms": 7.05,
+            "p99_ms": 7.36,
+            "max_ms": 7.36,
+            "mean_ms": 6.89
+          }
+        }
+      ]
+    },
+    {
+      "suite": "iso_slo",
+      "model": "Qwen4-NoSharing-FullKV",
+      "prompt_len": 262144,
+      "oom_or_unsupported": true,
+      "returncode": 1
+    }
+  ]
+}

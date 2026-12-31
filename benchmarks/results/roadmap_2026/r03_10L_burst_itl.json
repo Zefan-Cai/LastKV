@@ -1,0 +1,23 @@
+{
+  "suite": "burst_itl",
+  "model": "Qwen4-NoSharing-FullKV",
+  "base_context_len": 32768,
+  "requested_streams": 12,
+  "active_streams": 6,
+  "burst_prefills": 6,
+  "burst_tool_tokens": 4096,
+  "steady_itl": {
+    "p50_ms": 9.63,
+    "p95_ms": 9.92,
+    "p99_ms": 10.07,
+    "max_ms": 10.07,
+    "mean_ms": 9.63
+  },
+  "burst_itl": {
+    "p50_ms": 9.63,
+    "p95_ms": 9.79,
+    "p99_ms": 10.17,
+    "max_ms": 10.17,
+    "mean_ms": 9.63
+  }
+}

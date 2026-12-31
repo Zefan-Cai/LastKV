@@ -1,0 +1,23 @@
+{
+  "suite": "burst_itl",
+  "model": "ZefanCai/LastKV-Qwen4-Preview",
+  "base_context_len": 32768,
+  "requested_streams": 12,
+  "active_streams": 12,
+  "burst_prefills": 6,
+  "burst_tool_tokens": 4096,
+  "steady_itl": {
+    "p50_ms": 14.84,
+    "p95_ms": 16.29,
+    "p99_ms": 16.29,
+    "max_ms": 16.29,
+    "mean_ms": 14.95
+  },
+  "burst_itl": {
+    "p50_ms": 15.33,
+    "p95_ms": 145.95,
+    "p99_ms": 166.94,
+    "max_ms": 166.94,
+    "mean_ms": 34.48
+  }
+}

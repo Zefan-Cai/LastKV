@@ -43,6 +43,7 @@ dev = [
 ]
 
 [project.scripts]
+lastkv = "lastkv.cli:main"
 lastkv-patch-vllm = "lastkv.integrations.vllm.cli:main"
 
 [tool.setuptools.packages.find]

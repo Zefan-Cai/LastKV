@@ -9,7 +9,23 @@
 2. **Autoregressive Video Generation (`lastkv.models.video_h3`)** — `LastKV-H3` (`50L → 1L`, `33.12B` params, **TP=1..8**, zero-allocation Triton + Hopper cuDNN inference, `sample_kv` autoregressive sampler, V-scale calibration `calibrate_h3_v_scale`, and full **Hybrid Forcing** `LastKVH3HybridForcingTrainer` with `local_prev`, `local_sink`, and chunk-wise Ulysses CP)
 3. **Language & Multimodal Models (`lastkv.models.llm_base`, `lastkv.models.hf_retrofit`, `lastkv.models.qwen4`, `lastkv.integrations.vllm`)** —
    - **From-Scratch Pretraining & Inference**: `RecurrentLastKV` + `FastRecurrentLastKV` (`Split-DAG` / `Layer-Major`, packed `varlen`, `O(1)` ring-buffer decode, FSDP2 + Ulysses CP)
-   - **Post-Training `N → 1L` Retrofit**: Universal HuggingFace CausalLM `retrofit_hf_causal_lm` + full `LastKV-Qwen4-Preview` (`10L → 1L` `[L27]`) Hopper SFT / Deep-Chunk KL / Same-Weight OPD-RL / White-Box Merge stack + opt-in **vLLM V1** serving plugin (`lastkv-patch-vllm`).
+   - **Post-Training `N → 1L` Retrofit**: Universal HuggingFace CausalLM `retrofit_hf_causal_lm` + universal **`lastkv retrofit` CLI** (`lastkv/cli.py`, auto-detecting pure vs. Hybrid GDN/Mamba/Sliding-Window topologies) + **`LastKV-Qwen3.5-4B` (`24 GDN + 8 Full → 1L [L23]`, `-87.5%` KV)** + full `LastKV-Qwen4-Preview` (`10L → 1L` `[L27]`) Hopper SFT / Deep-Chunk KL / Same-Weight OPD-RL / White-Box Merge stack + opt-in **vLLM V1** serving plugin (`lastkv-patch-vllm`) + **SGLang RadixAttention PoC** (`lastkv.integrations.sglang`) + **Apple Silicon MLX / `llama.cpp` Engine Spec** + **Golden Parity `.safetensors` Suite**.
+
+---
+
+## Hard Facts & Scope Boundaries
+
+Quick reference addressing common architecture, licensing, memory, and evaluation questions:
+
+| Topic | Exact Fact |
+| :--- | :--- |
+| **GPU Weight Footprint (`LastKV-Qwen4-Preview`)** | **~70 GB GPU-resident BF16** (`35B` active MoE model). The `113.83 GB` HF disk size includes Qwen4's `~41 GB` CPU-staged `ple_embedding.ngram_embedding` (`20.48B` n-gram table), which stays in host RAM during serving. |
+| **License** | Core LastKV library (`lastkv/`, `examples/`, `benchmarks/`, `tests/`) is **MIT Licensed** ([`LICENSE`](LICENSE)). Only the opt-in vLLM overlay files under `lastkv/integrations/vllm/qwen4_overlay/` derived from upstream vLLM retain their original **Apache-2.0** headers. |
+| **Transient Consumer Scratchpad (Local Window)** | Consumer full-attention layers keep a bounded local window (`C = 2048` + `sink = 256`), costing **~36 MiB/seq** active (`~72 MiB/seq` with `bs = 2048` APC-safe 2-block window), **capped at ~288 MiB** for `B = 8` active sequences — strictly `O(1)` independent of context length (`128K`–`1M`). |
+| **Global KV Cache Compression** | **Qwen4 (`10L → 1L [L27]`)**: `20 → 2 KiB/tok` BF16 (**`-90.0%` / `10.0×`**). **Qwen3.5-4B (`8L → 1L [L23]`)**: `32 → 4 KiB/tok` BF16 (**`-87.5%` / `8.0×`**, `512 MiB` FP16 / `128 MiB` Q4_0 @ `128K`). Hybrid GDN layers retain their fixed `O(1)` recurrent state. |
+| **RULER Evaluation Scope (`Full All-6` vs `Core-5`)** | **32K–128K** (`Full-144`): Core-5 `99.79% vs 100.00%`, All-6 `94.3% vs 95.1%`. **256K** (`Core-5`): `100.00% tie`. **512K** (`Core-5`): `98.75% vs 100.00%`. **1M (`~956K` tok, `Full-48`)**: All-6 **`94.79% vs 91.15% (+3.65 pp)`**, Core-5 `98.75% vs 99.38%`. |
+| **Post-Training Retrofit vs Zero-Shot** | LastKV is **not** a zero-shot weightless plugin: retrofitting a pretrained model uses **`<0.1%` pretraining compute** (Same-Weight `Full-KV → 1-KV` Deep-Chunk KL + optional OPD-RL) to train zero-KV-overhead `DualSubspaceAdapter` projections. Donor KV remains 100% immutable and APC-compatible. |
+| **Short-Context & Dynamic Tool Schemas** | Prompts with `seq_len <= chunk_size` (`<= 2048`) bypass donor attention natively (`0%` LastKV tax). For multi-turn dynamic tool-schema updates, optional `pinned_full_kv_spans` keeps newly injected `<tools>...</tools>` spans in every consumer layer's own KV cache. |
 
 ---
 
@@ -162,8 +178,29 @@ lastkv-patch-vllm --apply
 vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code
 
 # Revert byte-for-byte back to the original vLLM installation at any time
+# Revert byte-for-byte back to the original vLLM installation at any time
 lastkv-patch-vllm --revert
+
+# 1-command vLLM V1 long-context smoke test (short bypass, unaligned APC, mini-RULER, 24-req refcount gate)
+python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview
+
+# Auto-detect full-attention layers & KV budget on any HF Transformer or Hybrid model
+lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
 ```
+
+---
+
+## Ecosystem, Engine Parity, Quantization & Research Docs
+
+| Guide / Tool | Scope | Key Artifact / Verification |
+| :--- | :--- | :--- |
+| **Golden Parity Suite (5 Fixtures)** | Numerical `< 1e-4` spec for third-party engines (`llama.cpp`, `MLX`, `Basalt`, `WayraLLM`, `Haro`, `Strata`, `b-line`) | [`docs/ENGINE_PARITY_SPEC.md`](docs/ENGINE_PARITY_SPEC.md) · [`scripts/verify_golden_parity.py`](scripts/verify_golden_parity.py) |
+| **Apple Silicon MLX & `llama.cpp` Ring Fix** | Pure MLX/NumPy reference + rollback-safe consumer ring-buffer fix for long `--think` + `cache_prompt` | [`docs/ENGINE_INTEGRATION_SPEC.md`](docs/ENGINE_INTEGRATION_SPEC.md) · [`examples/mlx_lastkv/`](examples/mlx_lastkv/mlx_lastkv_reference.py) · [`examples/llamacpp/`](examples/llamacpp/fix_consumer_ring_rollback.md) |
+| **Quantization & Hardware Fit Matrix** | `12 GB` phone → `192 GB` datacenter guide + `BF16 / FP8 / INT4` KV stacking (`0.0 pp` loss verified on H100!) | [`docs/QUANTIZATION_AND_HARDWARE_MATRIX.md`](docs/QUANTIZATION_AND_HARDWARE_MATRIX.md) · [`scripts/eval_quantized_kv_lastkv.py`](scripts/eval_quantized_kv_lastkv.py) |
+| **vLLM Upstream RFC & SGLang RadixLastKV** | Zero-`--trust-remote-code` vLLM V1 decomposition + `10×` lighter Radix-tree prefix sharing PoC | [`docs/VLLM_UPSTREAM_RFC.md`](docs/VLLM_UPSTREAM_RFC.md) · [`lastkv/integrations/sglang/`](lastkv/integrations/sglang/radix_lastkv_cache.py) |
+| **AMD ROCm / HIP Portability** | `MI300X` & `RX 7900 XTX` guide + automated `wave64` / non-PTX Triton AST audit | [`docs/ROCM.md`](docs/ROCM.md) · [`tests/test_triton_hip_portability.py`](tests/test_triton_hip_portability.py) |
+| **1M Ulysses CP & Split-DAG Training** | Multi-GPU chunk-wise CP + 1-shot layer-major trailing FlashAttention + `O(C·V)` Deep-Chunk KL | [`docs/ULYSSES_CP_SPLIT_DAG.md`](docs/ULYSSES_CP_SPLIT_DAG.md) · [`examples/train_1m_ulysses_cp.sh`](examples/train_1m_ulysses_cp.sh) |
+| **Edge Cold-Resume, Block-Sparse & Top-K Fusion** | `6.88×` smaller 4B KV snapshot (`3.24×` faster read), `26.04×` Block-Sparse 512K single-indexer reuse, `-12.23%` MSE Top-K 1-slot fusion | [`examples/edge_kv_cold_resume_bench.py`](examples/edge_kv_cold_resume_bench.py) · [`lastkv/ops/block_sparse_lastkv.py`](lastkv/ops/block_sparse_lastkv.py) · [`research/ablations/topk_kv_fusion_ablation.py`](research/ablations/topk_kv_fusion_ablation.py) |
 
 ---
 
@@ -175,7 +212,8 @@ Both Standard Transformer (`Full-KV Turbo`) and `LastKV Turbo` use identical fus
 | :--- | :--- | :---: | :--- |
 | **3D NVS** | `LastKV-NVS` (`24L → 1L`) | **24.0×** KV (`-95.8%`) | **Interactive (`2×TP4`)**: **`167.7 FPS` (`687k tok/s`)** @ `512²` & **`31.9 FPS` (`523k tok/s`)** @ `1024²` (`1.000×` CUDA-Graph parity, `24×` smaller KV) · **`1×H100` Max Context**: **`1,632` vs `66` views** (`1024²`) & **`6,528` vs `264` views** (`512²`, **`24.73×`**, `26.74M` tok) · **`8×H100` Multi-Scene**: **`1,056` vs `40` scenes (`26.4×`, `271k tok/s`)** & **`768` vs `32` objects (`24×`)** · **`2.1M`-tok Extreme (`DL3DV 512v`)**: **`96` vs `2` scenes (`48×`)** at **`6.25` vs `4.60 v/s` (`+35.9%` whole-node throughput)** |
 | **Video DiT** | `LastKV-H3` (`50L → 1L`) | **Up to `41.0×`** KV (`-97.6%`) | **Whole-Node Throughput (`8×H100`)**: **`120.86 RGB FPS` (`69.3k video tok/s`, `0.99 s / 5s clip`)** @ 5s & **`17.18 s`** 50-step E2E (`1.003×` faster than `17.24 s`), up to **`+9.7%` higher 8-GPU simultaneous FPS** (`49.24` vs `44.89 FPS` @ 30s) with **`2.7×–16×` active streams** · **Max Horizon (`B=1`)**: `8×H100` **`101.54 min` (`146,217` frames)** vs `2.43 min` (**`41.8×`**); `1×H100` **`163.6 s`** vs `4.25 s` (**`38.5×`**, single GPU beats `8×H100` Full-KV `145.9 s`!) · **Max Concurrency (`TP=8`)**: **`174` vs `34`** @ 5s (`5.1×`), **`76` vs `2`** @ 60s (**`38×`**), **`58` vs `1`** @ 90s (**`58×`**), **`38` vs `0`** @ 149s (`Full-KV` OOM) |
-| **LLM / VLM** | `LastKV-Qwen4-Preview` (`1-KV [L27]`) | **10.0×** Global KV reduction (`20 → 2 KiB/tok`) | **`6.7×`** 1M concurrency (`11.4×` vs `1.70×` BF16 KV; up to `18.2×` / `19.12M` tok FP8 KV) · **`833.2 tok/s`** @ 1M (`B=11`, **`4.49×`** Qwen4 `185.5` wall @ `B=1`) · **`1,296.8 tok/s`** @ 512K (`B=20`, **`2.92×`** Qwen4 `444.5` wall @ `B=3`) · **`1,881.9 tok/s`** @ 256K (`B=34`, **`2.54×`** Qwen4 `739.7` wall @ `B=6`; `2,150.8` @ `B=42` FP8 KV) · **`2,470.2 tok/s`** @ 128K (`B=52`, **`2.17×`** Qwen4 `1,138.9` wall @ `B=12`) |
+| **LLM / VLM** | `LastKV-Qwen4-Preview` (`1-KV [L27]`) | **10.0×** Global KV reduction (`20 → 2 KiB/tok`) | **`1×H100 80GB` Full `1M` (`1,048,000` tok) `B=1`**: **`117.37 tok/s`** (`p99 ITL = 9.45 ms`, vs Full-KV physical OOM @ `254K`) · **Iso-SLO (`p99 ≤ 60 ms`)**: **`6` vs `1` (`6.0×`)** @ `128K` & **`4` vs `0`** @ `256K` · **Dynamic Tool-Calling (`R01` pinned)**: **`66.67%`** exact tie with `10L` (`+8.34 pp` exact params, `0%` refusal) · **`+ FP8 KV` (`1 KiB/tok`, `20×`)**: **`121.95 tok/s` @ `256K`** with **`0.0 pp`** Exact-ID loss · **Multi-GPU Serving**: **`833.2 tok/s`** @ `1M` (`4.49×`), **`2,470.2 tok/s`** @ `128K` (`2.17×`) |
+| **Edge 4B Hybrid** | `LastKV-Qwen3.5-4B-Preview` (`8L → 1L [L23]`) | **8.0×** Global KV reduction (`32 → 4 KiB/tok`) | **`RULER 4K / 16K / 32K / 64K`**: **`100% / 100% / 100% / 100%`** (exact tie with Stock `8L`) · **Quantized KV (`BF16 / FP8 / INT4-G32`)**: **`4/4 (100%)`** across all 3 precisions (`1,024 MiB` @ `1M` INT4) · **Disk Cold-Resume (`128K`)**: **`6.88×` smaller** (`4,120 → 599 MiB` BF16, `3.24×` faster NVMe read) & **`6.33×` smaller** (`1,176 → 185.7 MiB` Q4) |
 
 ---
 
@@ -184,22 +222,29 @@ Both Standard Transformer (`Full-KV Turbo`) and `LastKV Turbo` use identical fus
 ```text
 LastKV/
 ├── lastkv/
+│   ├── cli.py                     # Universal `lastkv retrofit` auto-topology CLI & memory estimator
 │   ├── config.py                  # Unified cross-modality LastKVConfig
 │   ├── nn/                        # Shared inference/training DualSubspaceAdapter, KeyRegainAdapter, ChunkBlendGate
 │   ├── cache/                     # StaticLastKVCache, StaticFullKVCache, AKVWorkspace, HF cache, CacheAppend
-│   ├── ops/                       # Triton/PyTorch LSE merge, RoPE+Gain, multi-zone FA, varlen, elementwise, paged QSA
+│   ├── ops/                       # Triton/PyTorch LSE merge, RoPE+Gain, multi-zone FA, varlen, block-sparse single-indexer, paged QSA
 │   ├── models/
 │   │   ├── nvs_3d/                # 3D LastKV-NVS (24L -> 1L: LastKVNVSModel, NVSTurboModel TP=1..4, 6-stage DDP trainer/)
 │   │   ├── video_h3/              # Video LastKV-H3 (50L -> 1L: akv_turbo/hf_turbo Triton kernels, Hybrid Forcing trainer, Ulysses CP)
 │   │   ├── llm_base/              # From-scratch RecurrentLastKV (shared_kv_proj) + FastRecurrentLastKV (Split-DAG, varlen, Ulysses CP)
-│   │   ├── hf_retrofit/           # Universal HF CausalLM N -> 1L post-training retrofit & exporter
+│   │   ├── hf_retrofit/           # Universal HF CausalLM N -> 1L post-training retrofit, pinned_full_kv_spans & exporter
+│   │   ├── qwen3_5/               # Edge 4B Hybrid Qwen3.5 (24 GDN + 8 Full -> 1L [L23]) Partial-RoPE retrofit & Deep-Chunk KL trainer
 │   │   └── qwen4/                 # LastKV-Qwen4-Preview Hopper SFT, OPD-RL, FP8 U1 sync, vLLM export & nullspace merge
-│   ├── integrations/vllm/         # Opt-in vLLM V1 9-file 3-mode Qwen4 overlay (`qwen4_overlay/`) & CLI
+│   ├── integrations/
+│   │   ├── vllm/                  # Opt-in vLLM V1 3-mode Qwen4 overlay, CLI & 1-command smoke test (`smoke.py`)
+│   │   └── sglang/                # SGLang RadixAttention 1-layer historical KV pool PoC (`radix_lastkv_cache.py`)
 │   └── train/                     # Autograd ops, gate annealing, DeepChunkKLDistillLoss, OPD-RL & router policies
-├── examples/                      # Runnable training & rendering scripts for 3D, Video H3, Pretrain LLM, Post-Train LLM
-├── benchmarks/                    # 3D, Video, extreme 1x-8x H100, and vLLM V1 benchmarks + README.md & raw results/ JSONs
+├── docs/                          # Engine Integration/Parity Specs, Quantization Matrix, vLLM RFC, ROCm, Ulysses CP, HF Card
+├── examples/                      # 3D, Video, LLM, Apple Silicon MLX reference, llama.cpp ring fix, edge cold-resume, 1M CP launcher
+├── research/ablations/            # Zero-extra-KV Top-K Layer Gated 1-Slot KV Fusion & Adaptive Chunk ablations
+├── benchmarks/                    # 3D, Video, vLLM V1 ITL/Iso-SLO/1M, BFCL Dynamic Tools, Exact-ID Near-Miss, Block-Sparse, walk46
+├── scripts/                       # Golden parity generator/verifier, Qwen3.5 dataset builder, KV quantizer, MRoPE calibrator
 ├── docker/                        # Dockerfile.pytorch & Dockerfile.vllm
-└── tests/test_lastkv_unified.py   # Cross-modality unit & integration verification suite
+└── tests/                         # Cross-modality, vLLM refcount/APC, Qwen3.5, MLX parity, CLI, SGLang, ROCm, Block-Sparse, Top-K tests
 ```
 
 ## License

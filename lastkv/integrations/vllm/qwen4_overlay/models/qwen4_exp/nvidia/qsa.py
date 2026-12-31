@@ -255,6 +255,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     num_decodes: int
     num_decode_tokens: int
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -331,6 +332,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
+            max_seq_len=int(getattr(cm, "max_seq_len", 0) or 0),
         )
         if not self.use_flashinfer or fast_build or num_prefills == 0:
             return metadata
@@ -514,6 +516,20 @@ class Qwen4ExpQSAImpl(
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             num_decode_tokens = nvidia_metadata.num_decode_tokens
             pos_actual = positions[:num_tokens]
+            # R04 short-context bypass: when max_seq_len <= lastkv_chunk_size, every causal key
+            # belongs to Own KV (zero donor reads!). Guard decode with `not is_current_stream_capturing()`
+            # so captured CUDA graphs stay valid when replayed at long contexts!
+            lastkv_chunk = int(getattr(layer, "lastkv_chunk_size", 0) or 0)
+            short_ctx_bypass = (
+                donor_kv_cache is not None
+                and lastkv_chunk > 0
+                and 0 < nvidia_metadata.max_seq_len <= lastkv_chunk
+            )
+            decode_donor = (
+                None
+                if (short_ctx_bypass and not torch.cuda.is_current_stream_capturing())
+                else donor_kv_cache
+            )
             self.attend(
                 layer,
                 query[:num_decode_tokens],
@@ -524,10 +540,10 @@ class Qwen4ExpQSAImpl(
                 False,
                 out[:num_decode_tokens],
                 output_gate[:num_decode_tokens],
-                donor_kv_cache=donor_kv_cache,
-                donor_block_table=donor_block_table,
-                lo_donor_kv_cache=lo_donor_kv_cache,
-                lo_donor_block_table=lo_donor_block_table,
+                donor_kv_cache=decode_donor,
+                donor_block_table=donor_block_table if decode_donor is not None else None,
+                lo_donor_kv_cache=lo_donor_kv_cache if decode_donor is not None else None,
+                lo_donor_block_table=lo_donor_block_table if decode_donor is not None else None,
                 logical_positions=pos_actual[:num_decode_tokens],
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
@@ -535,8 +551,9 @@ class Qwen4ExpQSAImpl(
             if num_decode_tokens == num_tokens:
                 return output
             prefill_rows = slice(num_decode_tokens, num_tokens)
+            prefill_donor = None if short_ctx_bypass else donor_kv_cache
             flashinfer_prefill = (
-                None if donor_kv_cache is not None else nvidia_metadata.flashinfer_prefill
+                None if prefill_donor is not None else nvidia_metadata.flashinfer_prefill
             )
             if flashinfer_prefill is None:
                 self.attend(
@@ -549,10 +566,10 @@ class Qwen4ExpQSAImpl(
                     True,
                     out[prefill_rows],
                     output_gate[prefill_rows],
-                    donor_kv_cache=donor_kv_cache,
-                    donor_block_table=donor_block_table,
-                    lo_donor_kv_cache=lo_donor_kv_cache,
-                    lo_donor_block_table=lo_donor_block_table,
+                    donor_kv_cache=prefill_donor,
+                    donor_block_table=donor_block_table if prefill_donor is not None else None,
+                    lo_donor_kv_cache=lo_donor_kv_cache if prefill_donor is not None else None,
+                    lo_donor_block_table=lo_donor_block_table if prefill_donor is not None else None,
                     logical_positions=pos_actual[prefill_rows],
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,

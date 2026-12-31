@@ -1,0 +1,29 @@
+{
+  "suite": "b1_extreme",
+  "model": "Qwen4-NoSharing-FullKV",
+  "results": [
+    {
+      "suite": "b1_extreme",
+      "model": "Qwen4-NoSharing-FullKV",
+      "prompt_len": 131072,
+      "oom_or_unsupported": false,
+      "ttft_s": 3.144,
+      "preemption_recovery_s": 3.15,
+      "decode_itl": {
+        "p50_ms": 6.99,
+        "p95_ms": 7.15,
+        "p99_ms": 8.12,
+        "max_ms": 8.12,
+        "mean_ms": 6.83
+      },
+      "decode_tok_s": 146.41
+    },
+    {
+      "suite": "b1_extreme",
+      "model": "Qwen4-NoSharing-FullKV",
+      "prompt_len": 262144,
+      "oom_or_unsupported": true,
+      "error": "To serve at least one request with the model's max seq len (262400), (5.29 GiB KV cache is needed, which is larger than the available KV cache memory (5.11 GiB). Based on the available memory, the estimated maximum model length is 254592. T"
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "lastkv_model": "LastKV-Qwen3.5-4B-Preview",
+  "stock_model": "Qwen/Qwen3.5-4B",
+  "lengths": [
+    4096,
+    16384,
+    32768,
+    65536
+  ],
+  "runs": {
+    "lastkv_1L": {
+      "load_and_eval_s": 114.6,
+      "cache_report_128k": {
+        "num_layers": 32,
+        "num_full_attn_layers": 8,
+        "num_gdn_layers": 24,
+        "donor_layers": [
+          23
+        ],
+        "fullkv_bytes": 4294967296,
+        "lastkv_bytes": 602902528,
+        "gdn_fixed_state_bytes": 50331648,
+        "kv_compression_ratio": 7.123817029342428,
+        "asymptotic_kv_compression": 8.0,
+        "snapshot_128k_fp16_mib": 512.0,
+        "snapshot_128k_q4_mib": 128.0
+      },
+      "ruler": {
+        "4096": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "16384": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "32768": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "65536": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        }
+      },
+      "dynamic_tool_16k": {
+        "hits": 3,
+        "total": 6,
+        "acc": 50.0,
+        "pinned_hits": 0,
+        "pinned_acc": 0.0
+      },
+      "repeated_entity_8lap_16k": {
+        "item_hits": 5,
+        "item_total": 18,
+        "item_acc": 27.78
+      }
+    },
+    "stock_8L": {
+      "load_and_eval_s": 57.3,
+      "cache_report_128k": null,
+      "ruler": {
+        "4096": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "16384": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "32768": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        },
+        "65536": {
+          "hits": 4,
+          "total": 4,
+          "acc": 100.0
+        }
+      },
+      "dynamic_tool_16k": {
+        "hits": 6,
+        "total": 6,
+        "acc": 100.0,
+        "pinned_hits": null,
+        "pinned_acc": null
+      },
+      "repeated_entity_8lap_16k": {
+        "item_hits": 18,
+        "item_total": 18,
+        "item_acc": 100.0
+      }
+    }
+  }
+}

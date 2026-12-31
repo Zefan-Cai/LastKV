@@ -1,0 +1,11 @@
+{
+  "model": "Qwen4-NoSharing-FullKV",
+  "minutes": 47.5,
+  "think": false,
+  "what_item_acc": 100.0,
+  "what_hits": "36/36",
+  "where_acc": 100.0,
+  "where_hits": "6/6",
+  "truncations": "0/18",
+  "elapsed_s": 54.72
+}

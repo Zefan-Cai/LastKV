@@ -146,3 +146,44 @@ python benchmarks/bench_extreme_h100.py nvs_1gpu --out nvs_3d_1gpu.json
 # Barrier-synchronized all-8-GPU simultaneous whole-node Video & 3D serving throughput
 torchrun --nproc_per_node=8 benchmarks/bench_extreme_h100.py node_8gpu --out node_8gpu.json
 ```
+
+---
+
+## 4. LLM / VLM Serving, Reliability, Edge 4B & Architecture Benchmarks (`1× H100 80GB`)
+
+Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_2026/).
+
+### 4.1 `1× H100 80GB` Single-GPU Serving Matrix (`LastKV-Qwen4-Preview 1L` vs. `NoSharing 10L`, BF16)
+
+| Suite / Horizon | **`NoSharing (10L Full-KV)`** | **`LastKV-Qwen4-Preview (1L)`** | **Gain vs. Full-KV** |
+|---|---:|---:|---:|
+| **Iso-SLO Concurrency (`128K`, `p99 ITL ≤ 60 ms`)** | `1` stream (`wall_hit_at = 1`) | **`6` streams (`p99 ≤ 60 ms`)** | **`6.0×` iso-SLO concurrency** |
+| **Iso-SLO Concurrency (`256K`, `p99 ITL ≤ 60 ms`)** | **`0` streams** (KV OOM `> 254,592` tok) | **`4` streams (`p99 ≤ 60 ms`)** | **`∞` (`4` vs `0`)** |
+| **Burst Tool Prefills (`32K` streams + `6×4K` bursts)** | `6/12` admitted (KV wall), `p50/p99 = 9.63 / 10.17 ms` | **`12/12` admitted + `6` bursts**, `p50/p99 = 15.33 / 166.94 ms` | **`2.0×` active streams · `+0.49 ms` median jitter** |
+| **APC Mixed (`32K` shared prefix + `4K–64K` suffix)** | `144.1–145.8 tok/s` (`p99 = 7.20–7.69 ms`) | `119.2–120.3 tok/s` (`p99 = 8.97–9.64 ms`, `309 ms` TTFT @ `+4K`) | Full APC hit on single shared donor layer |
+| **`B=1` Single-Stream `128K` (TTFT / Recov / Decode)** | `3.14 s / 3.15 s / 146.41 tok/s` (`p99 = 8.12 ms`) | `5.69 s / 5.64 s / 121.65 tok/s` (`p99 = 9.05 ms`) | `0.83×` B=1 speed · `10×` less KV |
+| **`B=1` Single-Stream `256K` (BF16 / `FP8 KV`)** | **OOM** (`max 254,592` tok) | **`12.11 s / 11.87 s / 122.85 tok/s`** (`FP8 KV`: **`121.95 tok/s`**, `p99 = 8.74 ms`) | **Unlocks 256K on 1 GPU** |
+| **`B=1` Single-Stream `512K`** | **OOM** | **`27.02 s / 25.29 s / 120.19 tok/s`** (`p99 = 9.63 ms`) | **Unlocks 512K on 1 GPU** |
+| **`B=1` Single-Stream `1M` (`1,048,000` tok)** | **OOM** | **`57.92 s / 55.79 s / 117.37 tok/s`** (`p99 = 9.45 ms`) | **Full `1M` BF16 on `1× H100 80GB`** |
+
+### 4.2 Dynamic Tool-Calling (`R01`), Exact-ID Near-Miss (`R13`), `FP8 KV` (`R06`), `walk46` (`R21/R22`) & Smoke (`R02`)
+
+| Benchmark | **`NoSharing (10L)`** | **`LastKV (1L BF16)`** | **`LastKV (1L + Feature)`** |
+|---|---:|---:|---:|
+| **BFCL-Style Dynamic Tools (`18.5K`, 24 cases)** | `66.67%` call · `33.33%` exact · `0%` refuse | `62.50%` call · `45.83%` exact · `0%` refuse | **`LASTKV_PIN_TOOL_SPANS=1`: `66.67%` call (100% tie) · `41.67%` exact (`+8.34 pp`) · `0%` refuse** |
+| **Exact UUID / SHA / Path (`32K / 64K / 128K`)** | `100% / 100% / 100%` (`0%` near-miss) | `100% / 100% / 88.9%` (`1` near-miss, `0` miss) | **`+ Native FP8 KV (1 KiB/tok, 20×)`: `100% / 100% / 88.9%` (`0.0 pp` compounding loss!)** |
+| **Multi-Lap Stream Regression (`walk46`, `47.5m`)** | `what 100% (36/36)` · `where 100% (6/6)` | **`what 100% (36/36)` · `where 100% (6/6)`** (`0/18` trunc) | — |
+| **vLLM V1 Live Smoke (`python -m lastkv.integrations.vllm.smoke`)** | — | **`passed: true` (`16/16` unaligned APC @ `pos=6500`, `8/8` mini-RULER, `24`-req `0` leaked blocks)** | — |
+
+### 4.3 Edge 4B Hybrid (`LastKV-Qwen3.5-4B-Preview`, `8L → 1L [L23]`), Block-Sparse (`R16`) & Top-K Fusion (`R18`)
+
+- **Symmetric `LastKV-Qwen3.5-4B-Preview (1L)` vs. `Stock Qwen3.5-4B (8L)`** (`results/roadmap_2026/qwen35_4b_eval.json`):
+  - `RULER 4K / 16K / 32K / 64K`: **`100.0% / 100.0% / 100.0% / 100.0%`** vs. `Stock 8L` `100.0% / 100.0% / 100.0% / 100.0%`.
+  - Quantized KV (`results/roadmap_2026/r06_kv_quant_qwen35.json`, `16K` needle): **`BF16 = 4/4 (100%)` · `FP8 = 4/4 (100%)` · `INT4-G32 = 4/4 (100%)`** (`1,024 MiB` @ `1M` INT4!).
+  - Edge Disk Cold-Resume (`results/roadmap_2026/r11_cold_resume_io.json`, `128K`): BF16 `4,120 → 599 MiB` (**`6.88×` smaller**, `3.24×` faster NVMe read, UFS3.1 `11.5s → 1.67s`); Q4 `1,176 → 185.7 MiB` (**`6.33×` smaller**, UFS3.1 `3.28s → 518ms`).
+- **LastKV × Block-Sparse Single-Indexer Reuse (`1× H100`, `results/roadmap_2026/r16_block_sparse_h100.json`)**:
+  - `64K`: `16.59 → 4.63 ms` (**`3.58×`**) · `128K`: `32.90 → 4.66 ms` (**`7.07×`**) · `256K`: `65.49 → 4.68 ms` (**`14.00×`**) · **`512K`: `125.53 → 4.82 ms` (`26.04×` decode attn speedup, `127.5×` donor BW cut, `100%` needle recall)**.
+- **Zero-Extra-KV Top-K Layer Gated 1-Slot Fusion (`results/roadmap_2026/r18_topk_fusion_qwen35.json`)**:
+  - Collapsing `[L15, L19, L23] → 1` shared slot (`0` extra KV bytes!) reduces 8-lap repeated-entity temporal-binding reconstruction MSE by **`-12.23%`** (`0.0763 → 0.0670`, cosine `0.8576 → 0.8728`).
+- **Multimodal MRoPE Adapter-Only Calibration (`R22`, `results/roadmap_2026/r22_mrope_calib_qwen35.json`)**:
+  - 12-step frozen-backbone adapter-only calibration (`12.04M` params) on `1,024`-frame streaming temporal-binding sequences completes in `36.3 s` on `1× H100` (`loss 0.0905 → 0.0633`, `deep_cos 0.9951 → 0.9966`).

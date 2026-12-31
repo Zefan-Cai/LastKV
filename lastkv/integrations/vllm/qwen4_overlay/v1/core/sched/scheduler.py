@@ -63,7 +63,10 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -650,7 +653,10 @@ class Scheduler(SchedulerInterface):
         if end < prefill_end:
             max_prefill_tokens = self.max_num_scheduled_tokens
             if getattr(self, "lastkv_chunk_size", None):
-                max_prefill_tokens = min(max_prefill_tokens, int(self.lastkv_chunk_size))
+                rem_in_chunk = int(self.lastkv_chunk_size) - (
+                    start % int(self.lastkv_chunk_size)
+                )
+                max_prefill_tokens = min(max_prefill_tokens, rem_in_chunk)
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
@@ -3225,6 +3231,70 @@ class Scheduler(SchedulerInterface):
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
+    def _maybe_pin_lastkv_tool_blocks(self, request: Request) -> None:
+        """R01: Optionally pin `<tools>...</tools>` KV blocks in SlidingWindowManager when LASTKV_PIN_TOOL_SPANS=1."""
+        import os as _os
+
+        if _os.environ.get("LASTKV_PIN_TOOL_SPANS", "0") != "1":
+            return
+        if not hasattr(self, "_lastkv_tool_tag_ids"):
+            self._lastkv_tool_tag_ids: list[tuple[list[int], list[int]]] = []
+            try:
+                from transformers import AutoTokenizer
+
+                tok_name = getattr(self.vllm_config.model_config, "tokenizer", None) or getattr(
+                    self.vllm_config.model_config, "model", None
+                )
+                if tok_name:
+                    tok = AutoTokenizer.from_pretrained(tok_name, trust_remote_code=True)
+                    for o_tag, c_tag in (("<tools>", "</tools>"), ("<tool_definitions>", "</tool_definitions>")):
+                        o_ids = tok.encode(o_tag, add_special_tokens=False)
+                        c_ids = tok.encode(c_tag, add_special_tokens=False)
+                        if o_ids and c_ids:
+                            self._lastkv_tool_tag_ids.append((o_ids, c_ids))
+            except Exception:
+                self._lastkv_tool_tag_ids = []
+
+        if not self._lastkv_tool_tag_ids:
+            return
+        ids = request.prompt_token_ids
+        if not ids:
+            return
+        n = len(ids)
+        spans: list[tuple[int, int]] = []
+        for o_ids, c_ids in self._lastkv_tool_tag_ids:
+            ol, cl = len(o_ids), len(c_ids)
+            i = 0
+            while i <= n - ol:
+                if ids[i : i + ol] == o_ids:
+                    j = i + ol
+                    end = n
+                    while j <= n - cl:
+                        if ids[j : j + cl] == c_ids:
+                            end = j + cl
+                            break
+                        j += 1
+                    spans.append((i, end))
+                    i = end
+                else:
+                    i += 1
+        if not spans:
+            return
+        coord = getattr(self.kv_cache_manager, "coordinator", None)
+        managers = getattr(coord, "single_type_managers", None) if coord is not None else None
+        if not managers:
+            return
+        for mgr in managers:
+            if isinstance(mgr, SlidingWindowManager):
+                bs = mgr.block_size
+                blk_ids: set[int] = set()
+                for s, e in spans:
+                    for b in range(s // bs, (max(e, s + 1) - 1) // bs + 1):
+                        if b > 0:
+                            blk_ids.add(b)
+                if blk_ids:
+                    mgr.pin_request_blocks(request.request_id, blk_ids, max_pinned_blocks=2)
+
     def add_request(self, request: Request) -> None:
         self._idle_step = None
         existing = self.requests.get(request.request_id)
@@ -3248,6 +3318,7 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            self._maybe_pin_lastkv_tool_blocks(request)
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens

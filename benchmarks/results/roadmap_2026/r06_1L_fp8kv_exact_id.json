@@ -1,0 +1,198 @@
+{
+  "model": "ZefanCai/LastKV-Qwen4-Preview",
+  "backend": "vllm",
+  "elapsed_s": 233.33,
+  "summary_by_len": {
+    "32768": {
+      "exact": 9,
+      "near_miss": 0,
+      "miss": 0,
+      "total_fields": 9,
+      "exact_pct": 100.0,
+      "near_miss_pct": 0.0,
+      "miss_pct": 0.0
+    },
+    "65536": {
+      "exact": 9,
+      "near_miss": 0,
+      "miss": 0,
+      "total_fields": 9,
+      "exact_pct": 100.0,
+      "near_miss_pct": 0.0,
+      "miss_pct": 0.0
+    },
+    "131072": {
+      "exact": 8,
+      "near_miss": 1,
+      "miss": 0,
+      "total_fields": 9,
+      "exact_pct": 88.89,
+      "near_miss_pct": 11.11,
+      "miss_pct": 0.0
+    }
+  },
+  "detailed": [
+    {
+      "context_len": 32768,
+      "zone": "head",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 32768,
+      "zone": "mid",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 32768,
+      "zone": "tail",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 65536,
+      "zone": "head",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 65536,
+      "zone": "mid",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 65536,
+      "zone": "tail",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 131072,
+      "zone": "head",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 131072,
+      "zone": "mid",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    },
+    {
+      "context_len": 131072,
+      "zone": "tail",
+      "scores": {
+        "uuid": {
+          "status": "exact",
+          "edit_dist": 0
+        },
+        "sha": {
+          "status": "near_miss",
+          "edit_dist": 1
+        },
+        "path": {
+          "status": "exact",
+          "edit_dist": 0
+        }
+      }
+    }
+  ]
+}

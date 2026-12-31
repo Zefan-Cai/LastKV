@@ -30,6 +30,11 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from lastkv.cache.static_cache import StaticLastKVCache
+from lastkv.models.hf_retrofit.pinned_spans import (
+    SpansInput,
+    normalize_batch_pinned_spans,
+    pinned_spans_to_mask,
+)
 from lastkv.nn.adapters import DualSubspaceAdapter
 from lastkv.nn.gates import ChunkBlendGate
 from lastkv.ops.lse_merge import merge_lse_2way
@@ -288,6 +293,7 @@ class LastKVRetrofittedCausalLM(nn.Module):
         sin_full: torch.Tensor,
         donor_kv_full: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
         start_layer: int,
+        pin_mask_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Split-DAG Layer-Major acceleration for consumer layers strictly after ``max(donor_layers)``."""
         B, S, _ = hidden_full.shape
@@ -304,7 +310,7 @@ class LastKVRetrofittedCausalLM(nn.Module):
             k_don, v_don = donor_kv_full[d_id]
             adapter = self.adapters[str(l_idx)] if str(l_idx) in self.adapters else None
 
-            if adapter is None and sink == 0:
+            if adapter is None and sink == 0 and pin_mask_global is None:
                 # Direct 1-shot full-sequence sliding_1c kernel (zero chunk loop!)
                 attn_out = sliding_1c_fullseq_attn(
                     q.transpose(1, 2),
@@ -318,7 +324,9 @@ class LastKVRetrofittedCausalLM(nn.Module):
                 q_idx = torch.arange(S, device=q.device).unsqueeze(1)
                 k_idx = torch.arange(S, device=q.device).unsqueeze(0)
                 own_mask = ((k_idx <= q_idx) & (q_idx - k_idx < C)) | ((k_idx < sink) & (k_idx <= q_idx))
-                don_mask = (k_idx >= sink) & (k_idx <= q_idx - C)
+                if pin_mask_global is not None:
+                    own_mask = own_mask | ((k_idx <= q_idx) & pin_mask_global.to(q.device).unsqueeze(0))
+                don_mask = (k_idx <= q_idx) & (~own_mask)
                 if don_mask.any():
                     attn_out = _dual_zone_causal_attn(
                         q,
@@ -336,13 +344,20 @@ class LastKVRetrofittedCausalLM(nn.Module):
             hidden = self._run_decoder_layer_with_attn_out(layer, hidden, attn_out)
         return hidden
 
-    def forward_hidden(self, input_ids: torch.Tensor, *, force_full_kv: bool = False) -> torch.Tensor:
+    def forward_hidden(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        force_full_kv: bool = False,
+        pinned_full_kv_spans: SpansInput = None,
+    ) -> torch.Tensor:
         """Compute final normalized hidden states under LastKV (or Full-KV when ``force_full_kv=True``)."""
-        if force_full_kv:
-            return self._forward_full_kv_hidden(input_ids)
-
         B, S = input_ids.shape
         C = self.retrofit_config.chunk_size
+        # Zero-overhead R04 short-context bypass: for S <= C, every token resides in chunk 0 (no donor read!)
+        if force_full_kv or S <= C:
+            return self._forward_full_kv_hidden(input_ids)
+
         mode = self.retrofit_config.prev_chunk_mode
         sink = self.retrofit_config.sink_tokens
         max_donor = max(self.donor_layers)
@@ -353,6 +368,15 @@ class LastKVRetrofittedCausalLM(nn.Module):
         )
         chunk_end_layer = (max_donor + 1) if use_split_dag else self.num_layers
 
+        norm_spans = normalize_batch_pinned_spans(pinned_full_kv_spans, B, seq_len=S)
+        pin_mask_global: Optional[torch.Tensor] = None
+        if norm_spans is not None:
+            m = torch.zeros(S, dtype=torch.bool, device=input_ids.device)
+            for sp_list in norm_spans:
+                m |= pinned_spans_to_mask(sp_list, S, device=input_ids.device)
+            if m.any():
+                pin_mask_global = m
+
         hidden_in = self.backbone.embed_tokens(input_ids)
         pos_ids = torch.arange(S, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(B, S)
         cos_full, sin_full = _compute_rotary_cos_sin(
@@ -361,12 +385,12 @@ class LastKVRetrofittedCausalLM(nn.Module):
 
         # Donor KV histories accumulated across chunks: donor_id -> list of (k_chunk, v_chunk)
         donor_hist: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {d: [] for d in self.donor_layers}
-        # Consumer local bounded own history (last <= 2 chunks) and sink
+        # Consumer local bounded own history (last <= 2 chunks) and sink/pinned spans
         consumer_prev: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {
             l_idx: [] for l_idx in range(chunk_end_layer) if l_idx not in self.donor_set
         }
-        consumer_sink: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]] = {
-            l_idx: None for l_idx in range(chunk_end_layer) if l_idx not in self.donor_set
+        consumer_pin_kv: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {
+            l_idx: [] for l_idx in range(chunk_end_layer) if l_idx not in self.donor_set
         }
 
         chunk_outputs: List[torch.Tensor] = []
@@ -415,6 +439,16 @@ class LastKVRetrofittedCausalLM(nn.Module):
                             own_mask = (k_pos <= q_pos) & (q_pos - k_pos < C)
                             # Far donor: all donor chunks strictly before current chunk, masked to j <= i - C
                             d_past = d_chunks[:n_completed_prev_chunks]
+                            if consumer_pin_kv[l_idx]:
+                                k_pin = torch.cat([x[0] for x in consumer_pin_kv[l_idx]], dim=2)
+                                v_pin = torch.cat([x[1] for x in consumer_pin_kv[l_idx]], dim=2)
+                                p_pos = torch.cat([x[2] for x in consumer_pin_kv[l_idx]], dim=0)
+                                q_abs = torch.arange(c_start, c_end, device=q.device).unsqueeze(1)
+                                pin_m = p_pos.unsqueeze(0) <= (q_abs - C)
+                                if pin_m.any():
+                                    k_loc = torch.cat([k_pin, k_loc], dim=2)
+                                    v_loc = torch.cat([v_pin, v_loc], dim=2)
+                                    own_mask = torch.cat([pin_m, own_mask], dim=1)
                             if d_past:
                                 k_don_all = torch.cat([x[0] for x in d_past], dim=2)
                                 v_don_all = torch.cat([x[1] for x in d_past], dim=2)
@@ -422,12 +456,8 @@ class LastKVRetrofittedCausalLM(nn.Module):
                                 q_abs = torch.arange(c_start, c_end, device=q.device).unsqueeze(1)
                                 d_abs = torch.arange(s_don, device=q.device).unsqueeze(0)
                                 don_mask = (d_abs >= sink) & (d_abs <= q_abs - C)
-                                if sink > 0 and consumer_sink[l_idx] is not None and c_start >= C:
-                                    sk, sv = consumer_sink[l_idx]
-                                    k_loc = torch.cat([sk, k_loc], dim=2)
-                                    v_loc = torch.cat([sv, v_loc], dim=2)
-                                    sink_m = torch.ones((q_len, sk.shape[2]), device=q.device, dtype=torch.bool)
-                                    own_mask = torch.cat([sink_m, own_mask], dim=1)
+                                if pin_mask_global is not None:
+                                    don_mask = don_mask & (~pin_mask_global[:s_don].to(q.device).unsqueeze(0))
                                 if don_mask.any():
                                     attn_out = _dual_zone_causal_attn(
                                         q,
@@ -477,9 +507,16 @@ class LastKVRetrofittedCausalLM(nn.Module):
                             else:
                                 attn_out, _ = sdpa_with_lse(q, k_loc, v_loc, attn_mask=own_mask, is_causal=False)
 
-                    if sink > 0 and consumer_sink[l_idx] is None and c_start == 0:
-                        s_keep = min(sink, k_curr.shape[2])
-                        consumer_sink[l_idx] = (k_curr[:, :, :s_keep, :], v_curr[:, :, :s_keep, :])
+                    keep_local = torch.zeros(q_len, dtype=torch.bool, device=q.device)
+                    if sink > 0 and c_start < sink:
+                        keep_local[: min(q_len, sink - c_start)] = True
+                    if pin_mask_global is not None:
+                        keep_local |= pin_mask_global[c_start:c_end]
+                    if keep_local.any():
+                        idx_loc = torch.nonzero(keep_local, as_tuple=False).squeeze(-1)
+                        consumer_pin_kv[l_idx].append(
+                            (k_curr[:, :, idx_loc, :], v_curr[:, :, idx_loc, :], idx_loc + c_start)
+                        )
                     # Retain bounded recent consumer chunks only
                     max_keep = 2 if mode == "sliding_1c_blend_1c" else 1
                     consumer_prev[l_idx].append((k_curr, v_curr))
@@ -497,7 +534,12 @@ class LastKVRetrofittedCausalLM(nn.Module):
                 for d in self.donor_layers
             }
             hidden_mid = self._run_trailing_layer_major_sliding_1c(
-                hidden_mid, cos_full, sin_full, donor_kv_full, start_layer=chunk_end_layer
+                hidden_mid,
+                cos_full,
+                sin_full,
+                donor_kv_full,
+                start_layer=chunk_end_layer,
+                pin_mask_global=pin_mask_global,
             )
         return self.backbone.norm(hidden_mid)
 
@@ -508,9 +550,14 @@ class LastKVRetrofittedCausalLM(nn.Module):
         *,
         force_full_kv: bool = False,
         return_logits: Optional[bool] = None,
+        pinned_full_kv_spans: SpansInput = None,
     ) -> Dict[str, Any]:
         """Unified forward supporting memory-bounded chunked CE training and full-logit inference/KL distillation."""
-        hidden = self.forward_hidden(input_ids, force_full_kv=force_full_kv)
+        hidden = self.forward_hidden(
+            input_ids,
+            force_full_kv=force_full_kv,
+            pinned_full_kv_spans=pinned_full_kv_spans,
+        )
         want_logits = (labels is None) if return_logits is None else bool(return_logits)
         out: Dict[str, Any] = {"hidden_states": hidden}
 
@@ -525,6 +572,10 @@ class LastKVRetrofittedCausalLM(nn.Module):
                 chunk_tokens=self.retrofit_config.ce_chunk_tokens,
             )
             out["loss"] = loss
+            out["logits"] = None
+            return out
+
+        if not want_logits and labels is None:
             out["logits"] = None
             return out
 
@@ -563,6 +614,8 @@ class LastKVRetrofittedCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int = 16,
+        *,
+        pinned_full_kv_spans: SpansInput = None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Greedy autoregressive generation using real ``1-KV`` donor ``StaticLastKVCache`` + bounded consumer windows."""
         B, S_prompt = input_ids.shape
@@ -570,14 +623,27 @@ class LastKVRetrofittedCausalLM(nn.Module):
         device = input_ids.device
         dtype = self.backbone.embed_tokens.weight.dtype
         C = self.retrofit_config.chunk_size
+        sink = self.retrofit_config.sink_tokens
+
+        norm_spans = normalize_batch_pinned_spans(pinned_full_kv_spans, B, seq_len=total_max)
+        pin_mask_total: Optional[torch.Tensor] = None
+        if norm_spans is not None:
+            m = torch.zeros(total_max, dtype=torch.bool, device=device)
+            for sp_list in norm_spans:
+                m |= pinned_spans_to_mask(sp_list, total_max, device=device)
+            if m.any():
+                pin_mask_total = m
 
         donor_caches: Dict[int, StaticLastKVCache] = {
             d: StaticLastKVCache(B, self.num_kv_heads, total_max, self.head_dim, device=device, dtype=dtype)
             for d in self.donor_layers
         }
-        # Consumer layers hold at most the last C tokens (plus optional sink)
+        # Consumer layers hold at most the last C tokens (plus optional sink & pinned tool spans)
         consumer_windows: Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = {
             l_idx: (None, None) for l_idx in self.consumer_to_donor
+        }
+        consumer_pins: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {
+            l_idx: [] for l_idx in self.consumer_to_donor
         }
 
         def _step_tokens(tok_ids: torch.Tensor, start_pos: int) -> torch.Tensor:
@@ -615,36 +681,65 @@ class LastKVRetrofittedCausalLM(nn.Module):
                     else:
                         k_don = v_don = None
 
+                    q_abs = torch.arange(start_pos, start_pos + cur_len, device=device).unsqueeze(1)
                     if cur_len == 1:
-                        own_mask = None
-                        don_mask = None
+                        own_mask = torch.ones((1, s_loc), device=device, dtype=torch.bool)
                     else:
                         s_old = s_loc - cur_len
                         q_p = torch.arange(cur_len, device=device).unsqueeze(1) + s_old
                         k_p = torch.arange(s_loc, device=device).unsqueeze(0)
                         own_mask = (k_p <= q_p) & (q_p - k_p < C)
-                        if k_don is not None:
-                            q_abs = torch.arange(start_pos, start_pos + cur_len, device=device).unsqueeze(1)
-                            d_abs = torch.arange(far_n, device=device).unsqueeze(0)
-                            don_mask = d_abs <= (q_abs - C)
-                        else:
-                            don_mask = None
 
-                    if k_don is not None and (don_mask is None or don_mask.any()):
+                    # Prepend own sink & pinned spans strictly older than local window
+                    if consumer_pins[l_idx]:
+                        k_pin = torch.cat([x[0] for x in consumer_pins[l_idx]], dim=2)
+                        v_pin = torch.cat([x[1] for x in consumer_pins[l_idx]], dim=2)
+                        p_pos = torch.cat([x[2] for x in consumer_pins[l_idx]], dim=0)
+                        pin_m = p_pos.unsqueeze(0) <= (q_abs - C)
+                        if pin_m.any():
+                            k_loc_use = torch.cat([k_pin, k_loc], dim=2)
+                            v_loc_use = torch.cat([v_pin, v_loc], dim=2)
+                            own_mask_use = torch.cat([pin_m, own_mask], dim=1)
+                        else:
+                            k_loc_use, v_loc_use, own_mask_use = k_loc, v_loc, own_mask
+                    else:
+                        k_loc_use, v_loc_use, own_mask_use = k_loc, v_loc, own_mask
+
+                    if k_don is not None:
+                        d_abs = torch.arange(far_n, device=device).unsqueeze(0)
+                        don_mask = (d_abs >= sink) & (d_abs <= (q_abs - C))
+                        if pin_mask_total is not None:
+                            don_mask = don_mask & (~pin_mask_total[:far_n].unsqueeze(0))
+                    else:
+                        don_mask = None
+
+                    if k_don is not None and don_mask is not None and don_mask.any():
                         attn_out = _dual_zone_causal_attn(
                             q,
-                            k_loc,
-                            v_loc,
+                            k_loc_use,
+                            v_loc_use,
                             k_don,
                             v_don,
                             adapter=adapter,
-                            own_mask=own_mask,
+                            own_mask=own_mask_use,
                             donor_mask=don_mask,
-                            is_causal_own=(cur_len > 1 and own_mask is None),
+                            is_causal_own=False,
                         )
                     else:
                         attn_out, _ = sdpa_with_lse(
-                            q, k_loc, v_loc, attn_mask=own_mask, is_causal=(cur_len > 1 and own_mask is None)
+                            q, k_loc_use, v_loc_use, attn_mask=own_mask_use, is_causal=False
+                        )
+
+                    # Store sink & pinned tokens for future steps
+                    keep_local = torch.zeros(cur_len, dtype=torch.bool, device=device)
+                    if sink > 0 and start_pos < sink:
+                        keep_local[: min(cur_len, sink - start_pos)] = True
+                    if pin_mask_total is not None:
+                        keep_local |= pin_mask_total[start_pos : start_pos + cur_len]
+                    if keep_local.any():
+                        idx_loc = torch.nonzero(keep_local, as_tuple=False).squeeze(-1)
+                        consumer_pins[l_idx].append(
+                            (k_new[:, :, idx_loc, :], v_new[:, :, idx_loc, :], idx_loc + start_pos)
                         )
                     # Keep C - 1 tokens so the next token sees exactly C own tokens, itself included
                     drop = s_loc - (C - 1)

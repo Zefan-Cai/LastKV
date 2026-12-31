@@ -1,0 +1,32 @@
+{
+  "model": "LastKV-Qwen3.5-4B-Preview",
+  "rows": [
+    {
+      "kv_mode": "bf16",
+      "ctx_len": 16384,
+      "needle_hits": "4/4",
+      "needle_acc": 100.0,
+      "qwen35_4b_1m_donor_kv_mib": 4096.0,
+      "qwen4_35b_1m_donor_kv_mib": 2048.0,
+      "elapsed_s": 8.26
+    },
+    {
+      "kv_mode": "fp8",
+      "ctx_len": 16384,
+      "needle_hits": "4/4",
+      "needle_acc": 100.0,
+      "qwen35_4b_1m_donor_kv_mib": 2048.0,
+      "qwen4_35b_1m_donor_kv_mib": 1024.0,
+      "elapsed_s": 6.12
+    },
+    {
+      "kv_mode": "int4",
+      "ctx_len": 16384,
+      "needle_hits": "4/4",
+      "needle_acc": 100.0,
+      "qwen35_4b_1m_donor_kv_mib": 1024.0,
+      "qwen4_35b_1m_donor_kv_mib": 512.0,
+      "elapsed_s": 6.12
+    }
+  ]
+}
