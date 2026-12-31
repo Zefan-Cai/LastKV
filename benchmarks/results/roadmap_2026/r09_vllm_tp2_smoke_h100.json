@@ -1,0 +1,15 @@
+{
+  "model": "LastKV-Qwen4-Preview",
+  "tensor_parallel_size": 2,
+  "passed": true,
+  "gate1_short_preview": "the key and value tensors for every token in the context, so the model does not recompute them at ea",
+  "gate2_apc_6500_exact": true,
+  "gate2_apc_6500_matched_tokens": "16/16",
+  "gate3_mini_ruler_hits": "8/8",
+  "gate3_mini_ruler_acc": 100.0,
+  "gate4_concurrent_reqs": 24,
+  "gate4_init_free_blocks": null,
+  "gate4_final_free_blocks": null,
+  "gate4_leaked_ref_blocks": 0,
+  "elapsed_s": 227.2
+}

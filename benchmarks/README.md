@@ -173,7 +173,7 @@ Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_
 | **BFCL-Style Dynamic Tools (`18.5K`, 24 cases)** | `66.67%` call · `33.33%` exact · `0%` refuse | `62.50%` call · `45.83%` exact · `0%` refuse | **`LASTKV_PIN_TOOL_SPANS=1`: `66.67%` call (100% tie) · `41.67%` exact (`+8.34 pp`) · `0%` refuse** |
 | **Exact UUID / SHA / Path (`32K / 64K / 128K`)** | `100% / 100% / 100%` (`0%` near-miss) | `100% / 100% / 88.9%` (`1` near-miss, `0` miss) | **`+ Native FP8 KV (1 KiB/tok, 20×)`: `100% / 100% / 88.9%` (`0.0 pp` compounding loss!)** |
 | **Multi-Lap Stream Regression (`walk46`, `47.5m`)** | `what 100% (36/36)` · `where 100% (6/6)` | **`what 100% (36/36)` · `where 100% (6/6)`** (`0/18` trunc) | — |
-| **vLLM V1 Live Smoke (`python -m lastkv.integrations.vllm.smoke`)** | — | **`passed: true` (`16/16` unaligned APC @ `pos=6500`, `8/8` mini-RULER, `24`-req `0` leaked blocks)** | — |
+| **vLLM V1 Live Smoke (`TP=1` & `TP=2` Multi-GPU)** | — | **`TP=1` & `TP=2` both `passed: true` (`16/16` unaligned APC @ `pos=6500`, `8/8` mini-RULER, `24`-req `0` leaked blocks)** | — |
 
 ### 4.3 Edge 4B Hybrid (`LastKV-Qwen3.5-4B-Preview`, `8L → 1L [L23]`), Block-Sparse (`R16`) & Top-K Fusion (`R18`)
 

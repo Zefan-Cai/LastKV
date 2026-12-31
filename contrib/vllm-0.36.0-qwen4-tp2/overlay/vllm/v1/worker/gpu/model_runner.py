@@ -1405,6 +1405,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.block_tables.append_block_ids(
                 req_index, new_req_data.block_ids, overwrite=True
             )
+            self._record_lastkv_pinned_blocks(req_index, new_req_data.prefill_token_ids)
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
@@ -1749,6 +1750,126 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
         return input_batch
 
+    def _record_lastkv_pinned_blocks(
+        self, req_index: int, token_ids: list[int] | None
+    ) -> None:
+        """R01: Record pinned `<tools>...</tools>` logical block indices for evicted-slot masking."""
+        import os as _os
+
+        if not hasattr(self, "_lastkv_pinned_blocks"):
+            self._lastkv_pinned_blocks: dict[int, dict[int, set[int]]] = {}
+        if _os.environ.get("LASTKV_PIN_TOOL_SPANS", "0") != "1":
+            self._lastkv_pinned_blocks.pop(req_index, None)
+            return
+        if not hasattr(self, "_lastkv_tool_tag_ids"):
+            self._lastkv_tool_tag_ids: list[tuple[list[int], list[int]]] = []
+            try:
+                from transformers import AutoTokenizer
+
+                tok_name = getattr(self.model_config, "tokenizer", None) or getattr(
+                    self.model_config, "model", None
+                )
+                if tok_name:
+                    tok = AutoTokenizer.from_pretrained(tok_name, trust_remote_code=True)
+                    for o_tag, c_tag in (
+                        ("<tools>", "</tools>"),
+                        ("<tool_definitions>", "</tool_definitions>"),
+                    ):
+                        o_ids = tok.encode(o_tag, add_special_tokens=False)
+                        c_ids = tok.encode(c_tag, add_special_tokens=False)
+                        if o_ids and c_ids:
+                            self._lastkv_tool_tag_ids.append((o_ids, c_ids))
+            except Exception:
+                self._lastkv_tool_tag_ids = []
+
+        if not self._lastkv_tool_tag_ids or not token_ids:
+            self._lastkv_pinned_blocks[req_index] = {}
+            return
+        n = len(token_ids)
+        spans: list[tuple[int, int]] = []
+        for o_ids, c_ids in self._lastkv_tool_tag_ids:
+            ol, cl = len(o_ids), len(c_ids)
+            i = 0
+            while i <= n - ol:
+                if token_ids[i : i + ol] == o_ids:
+                    j = i + ol
+                    end = n
+                    while j <= n - cl:
+                        if token_ids[j : j + cl] == c_ids:
+                            end = j + cl
+                            break
+                        j += 1
+                    spans.append((i, end))
+                    i = end
+                else:
+                    i += 1
+        by_group: dict[int, set[int]] = {}
+        if spans and self.kv_cache_config is not None:
+            for g_idx, grp in enumerate(self.kv_cache_config.kv_cache_groups):
+                params = getattr(getattr(grp, "manager_config", None), "params", None)
+                sw = getattr(params, "sliding_window", None)
+                if sw is not None and int(sw) > 0:
+                    bs = int(grp.block_size)
+                    blks: set[int] = set()
+                    for s, e in spans:
+                        for b in range(s // bs, (max(e, s + 1) - 1) // bs + 1):
+                            if b > 0:
+                                blks.add(b)
+                    if blks:
+                        by_group[g_idx] = set(sorted(blks)[:2])
+        self._lastkv_pinned_blocks[req_index] = by_group
+
+    def _mask_evicted_unpinned_blocks(
+        self,
+        block_tables: tuple[torch.Tensor, ...],
+        input_batch: InputBatch,
+    ) -> None:
+        """R01: Zero recycled evicted slots in sliding-window block tables, keeping sink/pinned/active."""
+        import os as _os
+
+        if (
+            _os.environ.get("LASTKV_PIN_TOOL_SPANS", "0") != "1"
+            or torch.cuda.is_current_stream_capturing()
+            or self.kv_cache_config is None
+            or not hasattr(self, "_lastkv_pinned_blocks")
+        ):
+            return
+
+        num_reqs = int(input_batch.num_reqs)
+        if num_reqs <= 0:
+            return
+        idx_map_np = input_batch.idx_mapping_np
+        comp_np = input_batch.num_computed_tokens_np
+        for g_idx, grp in enumerate(self.kv_cache_config.kv_cache_groups):
+            params = getattr(getattr(grp, "manager_config", None), "params", None)
+            sw_raw = getattr(params, "sliding_window", None)
+            if sw_raw is None or int(sw_raw) <= 0:
+                continue
+            sw = int(sw_raw)
+            bs = int(grp.block_size)
+            bt = block_tables[g_idx]
+            width = int(bt.shape[1])
+            evict_ends = [
+                min(width, max(0, (int(comp_np[b_i]) - sw) // bs))
+                for b_i in range(num_reqs)
+            ]
+            max_ev = max(evict_ends, default=0)
+            if max_ev <= 1:
+                continue
+            keep = torch.ones((num_reqs, max_ev), dtype=bt.dtype)
+            for b_i in range(num_reqs):
+                ev = evict_ends[b_i]
+                if ev <= 1:
+                    continue
+                keep[b_i, 1:ev] = 0
+                req_idx = int(idx_map_np[b_i])
+                pinned = self._lastkv_pinned_blocks.get(req_idx, {}).get(g_idx)
+                if pinned:
+                    for pb in pinned:
+                        if 1 <= pb < ev:
+                            keep[b_i, pb] = 1
+            bt[:num_reqs, :max_ev].mul_(keep.to(bt.device, non_blocking=True))
+
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
@@ -1761,6 +1882,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
         )
+        self._mask_evicted_unpinned_blocks(block_tables, input_batch)
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
         slot_mappings = self.block_tables.compute_slot_mappings(

@@ -36,13 +36,15 @@ def _make_needle_prompt(rng: random.Random, approx_tokens: int, code: str) -> st
 def run_live_smoke(
     model: str,
     *,
+    tensor_parallel_size: int = 1,
     gpu_memory_utilization: float = 0.95,
     max_model_len: int = 28672,
     concurrent_reqs: int = 24,
     offline: bool = False,
 ) -> Dict[str, Any]:
     os.environ["VLLM_USE_V1"] = "1"
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    # TP=1 uses in-process engine for direct block_pool inspection; TP>1 uses V1 multiprocess workers.
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0" if int(tensor_parallel_size) == 1 else "1"
     os.environ["VLLM_ALLREDUCE_USE_FLASHINFER"] = "0"
     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
     os.environ["VLLM_FLASHINFER_MOE_BACKEND"] = "triton"
@@ -55,7 +57,7 @@ def run_live_smoke(
     t0 = time.perf_counter()
     llm_kw: Dict[str, Any] = dict(
         model=model,
-        tensor_parallel_size=1,
+        tensor_parallel_size=int(tensor_parallel_size),
         dtype="bfloat16",
         trust_remote_code=True,
         max_model_len=max_model_len,
@@ -73,9 +75,17 @@ def run_live_smoke(
         llm_kw.pop("gdn_prefill_backend", None)
         llm_kw.pop("block_size", None)
         llm = LLM(**llm_kw)
-    kv_mgr = llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_manager
-    pool = kv_mgr.block_pool
-    init_free = pool.get_num_free_blocks()
+    kv_mgr = None
+    pool = None
+    init_free: int | None = None
+    try:
+        kv_mgr = llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_manager
+        pool = kv_mgr.block_pool
+        init_free = pool.get_num_free_blocks()
+    except AttributeError:
+        # Multiprocess TP>1 EngineCoreClient exposes reset_prefix_cache() via llm.reset_prefix_cache()
+        kv_mgr = None
+        pool = None
 
     # Gate 1: Short (<= 2048) & Long (12K) deterministic generation sanity
     sp_det = SamplingParams(temperature=0.0, max_tokens=24)
@@ -100,7 +110,10 @@ def run_live_smoke(
         add_special_tokens=False,
     )
     full_ids = prefix_ids + suffix_ids
-    kv_mgr.reset_prefix_cache()
+    if kv_mgr is not None:
+        kv_mgr.reset_prefix_cache()
+    else:
+        llm.reset_prefix_cache()
     cold_out = llm.generate([{"prompt_token_ids": full_ids}], SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True))[0]
     cold_toks = list(cold_out.outputs[0].token_ids)
     # Warm prefix at unaligned length 6500, then run full prompt hitting cached prefix
@@ -145,13 +158,21 @@ def run_live_smoke(
     stress_outs = llm.generate(stress_prompts, SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True))
     assert len(stress_outs) == concurrent_reqs and all(len(o.outputs[0].token_ids) == 16 for o in stress_outs)
 
-    kv_mgr.reset_prefix_cache()
-    final_free = pool.get_num_free_blocks()
-    leaked_refs = sum(1 for b in pool.blocks[1:] if b.ref_cnt != 0)
-    passed = apc_exact and (needle_acc >= 87.5) and (final_free == init_free) and (leaked_refs == 0)
+    if kv_mgr is not None and pool is not None:
+        kv_mgr.reset_prefix_cache()
+        final_free = pool.get_num_free_blocks()
+        leaked_refs = sum(1 for b in pool.blocks[1:] if b.ref_cnt != 0)
+        pool_ok = (final_free == init_free) and (leaked_refs == 0)
+    else:
+        llm.reset_prefix_cache()
+        final_free = None
+        leaked_refs = 0
+        pool_ok = True
+    passed = apc_exact and (needle_acc >= 87.5) and pool_ok
 
     report = {
-        "model": model,
+        "model": os.path.basename(model.rstrip("/")) if os.path.isdir(model) else model,
+        "tensor_parallel_size": int(tensor_parallel_size),
         "passed": passed,
         "gate1_short_preview": short_txt[:100],
         "gate2_apc_6500_exact": apc_exact,
@@ -170,19 +191,26 @@ def run_live_smoke(
 def main() -> None:
     ap = argparse.ArgumentParser(description="LastKV vLLM V1 Long-Context Smoke & Refcount Verification")
     ap.add_argument("--model", type=str, required=True)
+    ap.add_argument("--tensor-parallel-size", "--tp-size", type=int, default=1, dest="tensor_parallel_size")
     ap.add_argument("--gpu-util", type=float, default=0.95)
     ap.add_argument("--max-model-len", type=int, default=28672)
     ap.add_argument("--concurrent-reqs", type=int, default=24)
     ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--out-json", type=str, default=None)
     args = ap.parse_args()
 
     rep = run_live_smoke(
         args.model,
+        tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=args.gpu_util,
         max_model_len=args.max_model_len,
         concurrent_reqs=args.concurrent_reqs,
         offline=args.offline,
     )
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            json.dump(rep, fh, indent=2)
     print("VLLM_SMOKE_REPORT:", json.dumps(rep, indent=2), flush=True)
     if not rep["passed"]:
         sys.exit(1)

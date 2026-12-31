@@ -118,6 +118,8 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
         quant_config: QuantizationConfig | None,
     ) -> None:
         self.num_kv_head_replicas = qkv_proj.num_kv_head_replicas
+        # LastKV replicated-attention: keep fused QKV+indexer replicated under TP>1.
+        disable_tp = bool(getattr(qkv_proj, "disable_tp", False))
         super().__init__(
             input_size=qkv_proj.input_size,
             output_sizes=[*qkv_proj.output_sizes, index_size * qkv_proj.tp_size],
@@ -125,6 +127,7 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
             params_dtype=qkv_proj.params_dtype,
             quant_config=quant_config,
             prefix=qkv_proj.prefix,
+            disable_tp=disable_tp,
         )
 
     def _load_shard(
@@ -282,6 +285,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         num_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
+        # LastKV replicated-attention: under TP>1 every rank runs all QSA heads locally.
+        if getattr(text_config, "lastkv_chunk_size", 0) and (
+            vllm_config.parallel_config.tensor_parallel_size > 1
+        ):
+            num_heads = int(text_config.num_attention_heads)
         self.use_flashinfer = is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
@@ -876,10 +884,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.config = config
         self.hidden_size = int(config.hidden_size)
         tp_size = get_tensor_model_parallel_world_size()
+        # LastKV replicated-attention: cross-head dual-subspace donor mixes all KV
+        # heads, so under TP>1 replicate QSA attention on every rank while MoE
+        # experts stay TP-sharded (zero TP all-reduce needed for attention).
+        self._lastkv_replicate_attn = bool(
+            getattr(config, "lastkv_chunk_size", 0) or 0
+        ) and tp_size > 1
         self.total_num_heads = int(config.num_attention_heads)
         if self.total_num_heads % tp_size:
             raise ValueError("QSA attention heads must be divisible by TP size")
-        self.num_heads = self.total_num_heads // tp_size
+        self.num_heads = (
+            self.total_num_heads
+            if self._lastkv_replicate_attn
+            else self.total_num_heads // tp_size
+        )
         # Decode/verify batches have at most 1 + num_spec query tokens per
         # request; use_prefill_config (max_query_len > this) steers the
         # config table. Shorter batches take the decode profile — harmless,
@@ -891,7 +909,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 raise ValueError("QSA KV heads must be divisible by TP size")
         elif tp_size % self.total_num_kv_heads:
             raise ValueError("TP size must be divisible by replicated QSA KV heads")
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        self.num_kv_heads = (
+            self.total_num_kv_heads
+            if self._lastkv_replicate_attn
+            else max(1, self.total_num_kv_heads // tp_size)
+        )
         self.head_dim = int(config.head_dim or self.hidden_size // self.total_num_heads)
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -908,6 +930,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             bias=False,
             quant_config=model.without_modelopt_fp4(quant_config),
             prefix=f"{prefix}.qkv_proj",
+            disable_tp=self._lastkv_replicate_attn,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -916,6 +939,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            disable_tp=self._lastkv_replicate_attn,
         )
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
@@ -989,7 +1013,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             _av_map = getattr(config, "lastkv_alpha_v", None) or {}
             _ak_full = list(_ak_map.get(str(layer_id), [0.1192029] * self.total_num_kv_heads))
             _av_full = list(_av_map.get(str(layer_id), [0.1192029] * self.total_num_kv_heads))
-            if self.total_num_kv_heads >= tp_size:
+            if self._lastkv_replicate_attn:
+                _h_idx = list(range(self.total_num_kv_heads))
+            elif self.total_num_kv_heads >= tp_size:
                 _s = tp_rank * self.num_kv_heads
                 _h_idx = list(range(_s, _s + self.num_kv_heads))
             else:

@@ -174,14 +174,15 @@ model.export_lastkv_checkpoint("./my_lastkv_ckpt")
 To serve [`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) in a Qwen4-enabled vLLM V1 environment (supports all 3 modes `blend` / `sliding_1c` / `sliding_1c_blend_1c` with APC-safe sliding windows and automatic `lastkv_alphas.safetensors` resolution):
 
 ```bash
-lastkv-patch-vllm --apply
-vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code
+# Auto-detects vLLM 0.35.x vs 0.36.0 and installs the matching TP>1 replicated-QSA overlay
+lastkv-patch-vllm --apply --target auto
+vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code --tensor-parallel-size 2
 
 # Revert byte-for-byte back to the original vLLM installation at any time
 lastkv-patch-vllm --revert
 
-# 1-command vLLM V1 long-context smoke test (short bypass, unaligned APC, mini-RULER, 24-req refcount gate)
-python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview
+# 1-command vLLM V1 long-context smoke test (supports --tensor-parallel-size 1 or 2+)
+python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview --tensor-parallel-size 2
 
 # Auto-detect full-attention layers & KV budget on any HF Transformer or Hybrid model
 lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
@@ -196,7 +197,7 @@ lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
 | **Golden Parity Suite (5 Fixtures)** | Numerical `< 1e-4` spec for third-party engines (`llama.cpp`, `MLX`, `Basalt`, `WayraLLM`, `Haro`, `Strata`, `b-line`) | [`docs/ENGINE_PARITY_SPEC.md`](docs/ENGINE_PARITY_SPEC.md) · [`scripts/verify_golden_parity.py`](scripts/verify_golden_parity.py) |
 | **Apple Silicon MLX & `llama.cpp` Ring Fix** | Pure MLX/NumPy reference + rollback-safe consumer ring-buffer fix for long `--think` + `cache_prompt` | [`docs/ENGINE_INTEGRATION_SPEC.md`](docs/ENGINE_INTEGRATION_SPEC.md) · [`examples/mlx_lastkv/`](examples/mlx_lastkv/mlx_lastkv_reference.py) · [`examples/llamacpp/`](examples/llamacpp/fix_consumer_ring_rollback.md) |
 | **Quantization & Hardware Fit Matrix** | `12 GB` phone → `192 GB` datacenter guide + `BF16 / FP8 / INT4` KV stacking (`0.0 pp` loss verified on H100!) | [`docs/QUANTIZATION_AND_HARDWARE_MATRIX.md`](docs/QUANTIZATION_AND_HARDWARE_MATRIX.md) · [`scripts/eval_quantized_kv_lastkv.py`](scripts/eval_quantized_kv_lastkv.py) |
-| **vLLM Upstream RFC & SGLang RadixLastKV** | Zero-`--trust-remote-code` vLLM V1 decomposition + `10×` lighter Radix-tree prefix sharing PoC | [`docs/VLLM_UPSTREAM_RFC.md`](docs/VLLM_UPSTREAM_RFC.md) · [`lastkv/integrations/sglang/`](lastkv/integrations/sglang/radix_lastkv_cache.py) |
+| **vLLM 0.36 + `TP>1` RFC & SGLang RadixLastKV** | Auto-detected vLLM `0.35`/`0.36` `TP>1` replicated QSA (`47.8M`-tok KV pool @ `TP=2`, live `2×H100` `TP=2` `16/16` APC & `8/8` RULER) + SGLang `10×` Radix PoC | [`docs/VLLM_UPSTREAM_RFC.md`](docs/VLLM_UPSTREAM_RFC.md) · [`contrib/vllm-0.36.0-qwen4-tp2/`](contrib/vllm-0.36.0-qwen4-tp2/README.md) · [`lastkv/integrations/sglang/`](lastkv/integrations/sglang/radix_lastkv_cache.py) |
 | **AMD ROCm / HIP Portability** | `MI300X` & `RX 7900 XTX` guide + automated `wave64` / non-PTX Triton AST audit | [`docs/ROCM.md`](docs/ROCM.md) · [`tests/test_triton_hip_portability.py`](tests/test_triton_hip_portability.py) |
 | **1M Ulysses CP & Split-DAG Training** | Multi-GPU chunk-wise CP + 1-shot layer-major trailing FlashAttention + `O(C·V)` Deep-Chunk KL | [`docs/ULYSSES_CP_SPLIT_DAG.md`](docs/ULYSSES_CP_SPLIT_DAG.md) · [`examples/train_1m_ulysses_cp.sh`](examples/train_1m_ulysses_cp.sh) |
 | **Edge Cold-Resume, Block-Sparse & Top-K Fusion** | `6.88×` smaller 4B KV snapshot (`3.24×` faster read), `26.04×` Block-Sparse 512K single-indexer reuse, `-12.23%` MSE Top-K 1-slot fusion | [`examples/edge_kv_cold_resume_bench.py`](examples/edge_kv_cold_resume_bench.py) · [`lastkv/ops/block_sparse_lastkv.py`](lastkv/ops/block_sparse_lastkv.py) · [`research/ablations/topk_kv_fusion_ablation.py`](research/ablations/topk_kv_fusion_ablation.py) |
