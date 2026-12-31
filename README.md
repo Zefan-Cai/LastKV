@@ -178,7 +178,6 @@ lastkv-patch-vllm --apply
 vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code
 
 # Revert byte-for-byte back to the original vLLM installation at any time
-# Revert byte-for-byte back to the original vLLM installation at any time
 lastkv-patch-vllm --revert
 
 # 1-command vLLM V1 long-context smoke test (short bypass, unaligned APC, mini-RULER, 24-req refcount gate)
@@ -201,6 +200,9 @@ lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
 | **AMD ROCm / HIP Portability** | `MI300X` & `RX 7900 XTX` guide + automated `wave64` / non-PTX Triton AST audit | [`docs/ROCM.md`](docs/ROCM.md) · [`tests/test_triton_hip_portability.py`](tests/test_triton_hip_portability.py) |
 | **1M Ulysses CP & Split-DAG Training** | Multi-GPU chunk-wise CP + 1-shot layer-major trailing FlashAttention + `O(C·V)` Deep-Chunk KL | [`docs/ULYSSES_CP_SPLIT_DAG.md`](docs/ULYSSES_CP_SPLIT_DAG.md) · [`examples/train_1m_ulysses_cp.sh`](examples/train_1m_ulysses_cp.sh) |
 | **Edge Cold-Resume, Block-Sparse & Top-K Fusion** | `6.88×` smaller 4B KV snapshot (`3.24×` faster read), `26.04×` Block-Sparse 512K single-indexer reuse, `-12.23%` MSE Top-K 1-slot fusion | [`examples/edge_kv_cold_resume_bench.py`](examples/edge_kv_cold_resume_bench.py) · [`lastkv/ops/block_sparse_lastkv.py`](lastkv/ops/block_sparse_lastkv.py) · [`research/ablations/topk_kv_fusion_ablation.py`](research/ablations/topk_kv_fusion_ablation.py) |
+| **LongBench-v2 & ComplexConstraints Failure Audit (`R12`)** | Root-cause breakdown + targeted v1.1 multi-hop / strict-rubric / bounded-CoT retrofit mixer | [`docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md`](docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md) · [`scripts/build_multihop_constraint_retrofit_mix.py`](scripts/build_multihop_constraint_retrofit_mix.py) |
+| **Video DiT ComfyUI Nodes & Smart-Glasses VLM Calc (`R15`)** | Generic Video DiT (`MAGI-2`/`Wan`/`H3`) ComfyUI patcher + always-on streaming endurance (`33m → 15.55 hr` on `12 GB` INT4!) | [`docs/VIDEO_DIT_AND_COMFYUI.md`](docs/VIDEO_DIT_AND_COMFYUI.md) · [`lastkv/integrations/comfyui/nodes.py`](lastkv/integrations/comfyui/nodes.py) · [`examples/streaming_vlm_calculator.py`](examples/streaming_vlm_calculator.py) |
+| **`LastKV × MLA` (`336 B/tok`) & H100 `50 MB` L2 Residency (`R17`/`R19`)** | Orthogonal `27L MLA → 1L` (`336 B/tok` INT4+FP8, `1.22×` @ `32K`) + CUDA `L2PersistingWindow` (`1.47×` @ `16K BF16`, `1.43×` @ `32K FP8`) | [`lastkv/ops/mla_lastkv.py`](lastkv/ops/mla_lastkv.py) · [`lastkv/ops/l2_persistent_lastkv.py`](lastkv/ops/l2_persistent_lastkv.py) · [`benchmarks/README.md`](benchmarks/README.md) |
 
 ---
 
@@ -226,7 +228,7 @@ LastKV/
 │   ├── config.py                  # Unified cross-modality LastKVConfig
 │   ├── nn/                        # Shared inference/training DualSubspaceAdapter, KeyRegainAdapter, ChunkBlendGate
 │   ├── cache/                     # StaticLastKVCache, StaticFullKVCache, AKVWorkspace, HF cache, CacheAppend
-│   ├── ops/                       # Triton/PyTorch LSE merge, RoPE+Gain, multi-zone FA, varlen, block-sparse single-indexer, paged QSA
+│   ├── ops/                       # Triton/PyTorch LSE merge, RoPE+Gain, multi-zone FA, varlen, block-sparse, MLA x LastKV, L2 persistent decode, paged QSA
 │   ├── models/
 │   │   ├── nvs_3d/                # 3D LastKV-NVS (24L -> 1L: LastKVNVSModel, NVSTurboModel TP=1..4, 6-stage DDP trainer/)
 │   │   ├── video_h3/              # Video LastKV-H3 (50L -> 1L: akv_turbo/hf_turbo Triton kernels, Hybrid Forcing trainer, Ulysses CP)
@@ -236,7 +238,8 @@ LastKV/
 │   │   └── qwen4/                 # LastKV-Qwen4-Preview Hopper SFT, OPD-RL, FP8 U1 sync, vLLM export & nullspace merge
 │   ├── integrations/
 │   │   ├── vllm/                  # Opt-in vLLM V1 3-mode Qwen4 overlay, CLI & 1-command smoke test (`smoke.py`)
-│   │   └── sglang/                # SGLang RadixAttention 1-layer historical KV pool PoC (`radix_lastkv_cache.py`)
+│   │   ├── sglang/                # SGLang RadixAttention 1-layer historical KV pool PoC (`radix_lastkv_cache.py`)
+│   │   └── comfyui/               # Generic Video DiT (`MAGI-2`/`Wan`/`H3`) ComfyUI custom nodes (`nodes.py`)
 │   └── train/                     # Autograd ops, gate annealing, DeepChunkKLDistillLoss, OPD-RL & router policies
 ├── docs/                          # Engine Integration/Parity Specs, Quantization Matrix, vLLM RFC, ROCm, Ulysses CP, HF Card
 ├── examples/                      # 3D, Video, LLM, Apple Silicon MLX reference, llama.cpp ring fix, edge cold-resume, 1M CP launcher

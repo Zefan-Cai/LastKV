@@ -187,3 +187,18 @@ Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_
   - Collapsing `[L15, L19, L23] → 1` shared slot (`0` extra KV bytes!) reduces 8-lap repeated-entity temporal-binding reconstruction MSE by **`-12.23%`** (`0.0763 → 0.0670`, cosine `0.8576 → 0.8728`).
 - **Multimodal MRoPE Adapter-Only Calibration (`R22`, `results/roadmap_2026/r22_mrope_calib_qwen35.json`)**:
   - 12-step frozen-backbone adapter-only calibration (`12.04M` params) on `1,024`-frame streaming temporal-binding sequences completes in `36.3 s` on `1× H100` (`loss 0.0905 → 0.0633`, `deep_cos 0.9951 → 0.9966`).
+
+### 4.4 Orthogonal `LastKV × MLA` (`R17`), H100 `50 MB` L2 Residency (`R19`) & Always-On Streaming VLM (`R15`)
+
+- **`LastKV × MLA` Orthogonal Compression (`1× H100`, `results/roadmap_2026/r17_mla_lastkv_h100.json`)**:
+  - `27L` MLA (`d_c = 512, d_r = 64`): `31,104 B/tok` (27L BF16) → **`1,152 B/tok` (1L BF16, `27×`)** → **`576 B/tok` (1L FP8, `54×`)** → **`352 B/tok` (INT4-G32 BF16-scale + FP8 RoPE)** → **`336 B/tok` (INT4-G32 FP8-scale + FP8 RoPE, `92.6×` vs 27L MLA, `336 MiB` @ `1M` tokens)**.
+  - Absorbed `27L` `B=1` decode on H100: **`27.0×` KV reduction** (`972 → 36 MiB` @ `32K`, `7,776 → 288 MiB` @ `262K`) with **`1.22×` faster decode (`1.949 → 1.599 ms`) at `32K`** (L2-resident shared latent) and zero quantization compounding loss in latent distillation (`BF16 cos 0.7468` vs `FP8 0.7475` vs `336 B/tok INT4+FP8 0.7436`).
+- **H100 `50 MB` L2 Cache Residency (`28L` CUDA-Graph GQA `B=1` Decode, `results/roadmap_2026/r19_l2_persistence_h100.json`)**:
+  - Hardware `cudaDevAttrMaxPersistingL2CacheSize = 31.25 MiB` pinned cleanly via `L2PersistingWindow` + Triton `eviction_policy="evict_last"`:
+    - `16K BF16` (`16 MiB` shared vs `448 MiB` Full-KV): **`405.7 → 271.6–276.0 us` (`1.47×–1.49×` faster `B=1` decode)**
+    - `32K BF16` (`32 MiB` vs `896 MiB`): **`645.1 → 514.0–530.8 us` (`1.22×–1.26×`)** · `64K BF16` (`64 MiB > 50 MB` L2): `1,095.4 → 1,091.5 us` (`1.00×`, exact `50 MB` L2 boundary transition)
+    - `16K / 32K / 64K FP8` (`8 / 16 / 32 MiB <= 50 MB` L2): **`383.4 → 280.2 us` (`1.37×`)** · **`603.2 → 421.8 us` (`1.43×`)** · **`1,037.5 → 964.4 us` (`1.08×`)**
+- **Always-On Streaming VLM Endurance (`1.0 FPS × 128 tok/frame + 60 text tok/min`, `results/roadmap_2026/r15_streaming_vlm_endurance.json`)**:
+  - `12 GB` Smart-Glasses / Phone (`LastKV-Qwen3.5-4B-Preview` INT4): `33.0 min` (Full BF16) → **`4.37 hr` (LastKV BF16) → `8.74 hr` (FP8 KV) → `15.55 hr` (INT4 KV)**
+  - `24 GB` Consumer GPU (`LastKV-Qwen4-Preview` INT4): `23.7 min` → **`3.91 hr` (BF16) → `7.82 hr` (FP8) → `13.91 hr` (INT4)**
+  - `80 GB` `1× H100` (`LastKV-Qwen4-Preview` BF16): `54.2 min` → **`8.99 hr` (BF16) → `17.98 hr` (FP8) → `31.97 hr` (INT4)**

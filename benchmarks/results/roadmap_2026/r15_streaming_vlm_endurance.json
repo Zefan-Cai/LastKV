@@ -1,0 +1,281 @@
+{
+  "fps": 1.0,
+  "tokens_per_frame": 128,
+  "rows": [
+    {
+      "profile": {
+        "name": "12 GB Smart-Glasses Companion / Phone (INT4 weights)",
+        "model_name": "LastKV-Qwen3.5-4B-Preview (8L -> 1L)",
+        "vram_gib": 12.0,
+        "weights_gib": 2.6,
+        "fixed_state_and_overhead_gib": 1.6,
+        "full_attn_layers": 8,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "chunk_size": 2048
+      },
+      "stream_config": {
+        "fps": 1.0,
+        "tokens_per_frame": 128,
+        "text_tokens_per_min": 60.0,
+        "tokens_per_sec": 129.0,
+        "kv_budget_gib": 7.8
+      },
+      "regimes": {
+        "full_kv_bf16": {
+          "global_kv_bytes_per_tok": 32768,
+          "local_window_mib": 0.0,
+          "max_tokens": 255590,
+          "duration_minutes": 33.02,
+          "duration_hours": 0.55
+        },
+        "lastkv_bf16": {
+          "global_kv_bytes_per_tok": 4096,
+          "local_window_mib": 56.0,
+          "max_tokens": 2030387,
+          "duration_minutes": 262.32,
+          "duration_hours": 4.37
+        },
+        "lastkv_fp8_kv": {
+          "global_kv_bytes_per_tok": 2048,
+          "local_window_mib": 56.0,
+          "max_tokens": 4060774,
+          "duration_minutes": 524.65,
+          "duration_hours": 8.74
+        },
+        "lastkv_int4_kv": {
+          "global_kv_bytes_per_tok": 1152,
+          "local_window_mib": 56.0,
+          "max_tokens": 7219154,
+          "duration_minutes": 932.71,
+          "duration_hours": 15.55
+        }
+      },
+      "endurance_gain_vs_fullkv_bf16": {
+        "lastkv_bf16_x": 7.94,
+        "lastkv_fp8_x": 15.89,
+        "lastkv_int4_x": 28.25
+      }
+    },
+    {
+      "profile": {
+        "name": "24 GB Consumer GPU (RTX 4090 / 7900 XTX, INT4 weights)",
+        "model_name": "LastKV-Qwen4-Preview (10L -> 1L)",
+        "vram_gib": 24.0,
+        "weights_gib": 19.2,
+        "fixed_state_and_overhead_gib": 1.3,
+        "full_attn_layers": 10,
+        "kv_heads": 2,
+        "head_dim": 256,
+        "chunk_size": 2048
+      },
+      "stream_config": {
+        "fps": 1.0,
+        "tokens_per_frame": 128,
+        "text_tokens_per_min": 60.0,
+        "tokens_per_sec": 129.0,
+        "kv_budget_gib": 3.5
+      },
+      "regimes": {
+        "full_kv_bf16": {
+          "global_kv_bytes_per_tok": 20480,
+          "local_window_mib": 0.0,
+          "max_tokens": 183500,
+          "duration_minutes": 23.71,
+          "duration_hours": 0.4
+        },
+        "lastkv_bf16": {
+          "global_kv_bytes_per_tok": 2048,
+          "local_window_mib": 36.0,
+          "max_tokens": 1816576,
+          "duration_minutes": 234.7,
+          "duration_hours": 3.91
+        },
+        "lastkv_fp8_kv": {
+          "global_kv_bytes_per_tok": 1024,
+          "local_window_mib": 36.0,
+          "max_tokens": 3633152,
+          "duration_minutes": 469.4,
+          "duration_hours": 7.82
+        },
+        "lastkv_int4_kv": {
+          "global_kv_bytes_per_tok": 576,
+          "local_window_mib": 36.0,
+          "max_tokens": 6458936,
+          "duration_minutes": 834.49,
+          "duration_hours": 13.91
+        }
+      },
+      "endurance_gain_vs_fullkv_bf16": {
+        "lastkv_bf16_x": 9.9,
+        "lastkv_fp8_x": 19.8,
+        "lastkv_int4_x": 35.2
+      }
+    },
+    {
+      "profile": {
+        "name": "24 GB Consumer GPU (RTX 4090, BF16 weights)",
+        "model_name": "LastKV-Qwen3.5-4B-Preview (8L -> 1L)",
+        "vram_gib": 24.0,
+        "weights_gib": 8.2,
+        "fixed_state_and_overhead_gib": 1.8,
+        "full_attn_layers": 8,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "chunk_size": 2048
+      },
+      "stream_config": {
+        "fps": 1.0,
+        "tokens_per_frame": 128,
+        "text_tokens_per_min": 60.0,
+        "tokens_per_sec": 129.0,
+        "kv_budget_gib": 14.0
+      },
+      "regimes": {
+        "full_kv_bf16": {
+          "global_kv_bytes_per_tok": 32768,
+          "local_window_mib": 0.0,
+          "max_tokens": 458752,
+          "duration_minutes": 59.27,
+          "duration_hours": 0.99
+        },
+        "lastkv_bf16": {
+          "global_kv_bytes_per_tok": 4096,
+          "local_window_mib": 56.0,
+          "max_tokens": 3655680,
+          "duration_minutes": 472.31,
+          "duration_hours": 7.87
+        },
+        "lastkv_fp8_kv": {
+          "global_kv_bytes_per_tok": 2048,
+          "local_window_mib": 56.0,
+          "max_tokens": 7311360,
+          "duration_minutes": 944.62,
+          "duration_hours": 15.74
+        },
+        "lastkv_int4_kv": {
+          "global_kv_bytes_per_tok": 1152,
+          "local_window_mib": 56.0,
+          "max_tokens": 12997973,
+          "duration_minutes": 1679.32,
+          "duration_hours": 27.99
+        }
+      },
+      "endurance_gain_vs_fullkv_bf16": {
+        "lastkv_bf16_x": 7.97,
+        "lastkv_fp8_x": 15.94,
+        "lastkv_int4_x": 28.33
+      }
+    },
+    {
+      "profile": {
+        "name": "48 GB Workstation GPU (RTX 6000 Ada, FP8 weights)",
+        "model_name": "LastKV-Qwen4-Preview (10L -> 1L)",
+        "vram_gib": 48.0,
+        "weights_gib": 35.0,
+        "fixed_state_and_overhead_gib": 2.2,
+        "full_attn_layers": 10,
+        "kv_heads": 2,
+        "head_dim": 256,
+        "chunk_size": 2048
+      },
+      "stream_config": {
+        "fps": 1.0,
+        "tokens_per_frame": 128,
+        "text_tokens_per_min": 60.0,
+        "tokens_per_sec": 129.0,
+        "kv_budget_gib": 10.8
+      },
+      "regimes": {
+        "full_kv_bf16": {
+          "global_kv_bytes_per_tok": 20480,
+          "local_window_mib": 0.0,
+          "max_tokens": 566231,
+          "duration_minutes": 73.16,
+          "duration_hours": 1.22
+        },
+        "lastkv_bf16": {
+          "global_kv_bytes_per_tok": 2048,
+          "local_window_mib": 36.0,
+          "max_tokens": 5643878,
+          "duration_minutes": 729.18,
+          "duration_hours": 12.15
+        },
+        "lastkv_fp8_kv": {
+          "global_kv_bytes_per_tok": 1024,
+          "local_window_mib": 36.0,
+          "max_tokens": 11287756,
+          "duration_minutes": 1458.37,
+          "duration_hours": 24.31
+        },
+        "lastkv_int4_kv": {
+          "global_kv_bytes_per_tok": 576,
+          "local_window_mib": 36.0,
+          "max_tokens": 20067123,
+          "duration_minutes": 2592.65,
+          "duration_hours": 43.21
+        }
+      },
+      "endurance_gain_vs_fullkv_bf16": {
+        "lastkv_bf16_x": 9.97,
+        "lastkv_fp8_x": 19.93,
+        "lastkv_int4_x": 35.44
+      }
+    },
+    {
+      "profile": {
+        "name": "80 GB Datacenter GPU (1x H100, BF16 weights)",
+        "model_name": "LastKV-Qwen4-Preview (10L -> 1L)",
+        "vram_gib": 80.0,
+        "weights_gib": 69.5,
+        "fixed_state_and_overhead_gib": 2.5,
+        "full_attn_layers": 10,
+        "kv_heads": 2,
+        "head_dim": 256,
+        "chunk_size": 2048
+      },
+      "stream_config": {
+        "fps": 1.0,
+        "tokens_per_frame": 128,
+        "text_tokens_per_min": 60.0,
+        "tokens_per_sec": 129.0,
+        "kv_budget_gib": 8.0
+      },
+      "regimes": {
+        "full_kv_bf16": {
+          "global_kv_bytes_per_tok": 20480,
+          "local_window_mib": 0.0,
+          "max_tokens": 419430,
+          "duration_minutes": 54.19,
+          "duration_hours": 0.9
+        },
+        "lastkv_bf16": {
+          "global_kv_bytes_per_tok": 2048,
+          "local_window_mib": 36.0,
+          "max_tokens": 4175872,
+          "duration_minutes": 539.52,
+          "duration_hours": 8.99
+        },
+        "lastkv_fp8_kv": {
+          "global_kv_bytes_per_tok": 1024,
+          "local_window_mib": 36.0,
+          "max_tokens": 8351744,
+          "duration_minutes": 1079.04,
+          "duration_hours": 17.98
+        },
+        "lastkv_int4_kv": {
+          "global_kv_bytes_per_tok": 576,
+          "local_window_mib": 36.0,
+          "max_tokens": 14847544,
+          "duration_minutes": 1918.29,
+          "duration_hours": 31.97
+        }
+      },
+      "endurance_gain_vs_fullkv_bf16": {
+        "lastkv_bf16_x": 9.96,
+        "lastkv_fp8_x": 19.91,
+        "lastkv_int4_x": 35.4
+      }
+    }
+  ]
+}

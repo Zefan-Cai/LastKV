@@ -1,0 +1,87 @@
+{
+  "device": "NVIDIA H100 80GB HBM3",
+  "config": {
+    "num_layers": 27,
+    "num_heads": 16,
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 64
+  },
+  "bytes_per_token": {
+    "standard_mha_bf16": 331776.0,
+    "mla_all_layers_bf16": 31104.0,
+    "mla_4storage_bf16": 4608.0,
+    "mla_4storage_int4_fp8": 1344.0,
+    "lastkv_mla_1l_bf16": 1152.0,
+    "lastkv_mla_1l_fp8": 576.0,
+    "lastkv_mla_1l_int4_bf16scale_fp8rope": 352.0,
+    "lastkv_mla_1l_int4_fp8scale_fp8rope": 336.0
+  },
+  "kv_footprint_1m_tokens_mib": {
+    "standard_mha_bf16": 331776.0,
+    "mla_all_layers_bf16": 31104.0,
+    "mla_4storage_bf16": 4608.0,
+    "mla_4storage_int4_fp8": 1344.0,
+    "lastkv_mla_1l_bf16": 1152.0,
+    "lastkv_mla_1l_fp8": 576.0,
+    "lastkv_mla_1l_int4_bf16scale_fp8rope": 352.0,
+    "lastkv_mla_1l_int4_fp8scale_fp8rope": 336.0
+  },
+  "distillation_parity": {
+    "steps": 100,
+    "elapsed_s": 2.49,
+    "initial_mse": 0.167713,
+    "final_mse": 0.045633,
+    "heldout_eval": {
+      "bf16": {
+        "mean_mse": 0.053857,
+        "mean_cosine": 0.74681
+      },
+      "fp8": {
+        "mean_mse": 0.053681,
+        "mean_cosine": 0.74746
+      },
+      "int4_fp8": {
+        "mean_mse": 0.054348,
+        "mean_cosine": 0.74364
+      }
+    }
+  },
+  "decode_27l_h100": [
+    {
+      "seq_len": 32768,
+      "full_27l_mla_kv_mib": 972.0,
+      "lastkv_1l_mla_kv_mib": 36.0,
+      "kv_reduction_x": 27.0,
+      "full_27l_mla_decode_ms": 1.949,
+      "lastkv_1l_mla_decode_ms": 1.599,
+      "decode_speedup_x": 1.22
+    },
+    {
+      "seq_len": 65536,
+      "full_27l_mla_kv_mib": 1944.0,
+      "lastkv_1l_mla_kv_mib": 72.0,
+      "kv_reduction_x": 27.0,
+      "full_27l_mla_decode_ms": 3.595,
+      "lastkv_1l_mla_decode_ms": 3.467,
+      "decode_speedup_x": 1.04
+    },
+    {
+      "seq_len": 131072,
+      "full_27l_mla_kv_mib": 3888.0,
+      "lastkv_1l_mla_kv_mib": 144.0,
+      "kv_reduction_x": 27.0,
+      "full_27l_mla_decode_ms": 6.672,
+      "lastkv_1l_mla_decode_ms": 6.71,
+      "decode_speedup_x": 0.99
+    },
+    {
+      "seq_len": 262144,
+      "full_27l_mla_kv_mib": 7776.0,
+      "lastkv_1l_mla_kv_mib": 288.0,
+      "kv_reduction_x": 27.0,
+      "full_27l_mla_decode_ms": 12.913,
+      "lastkv_1l_mla_decode_ms": 12.845,
+      "decode_speedup_x": 1.01
+    }
+  ]
+}
