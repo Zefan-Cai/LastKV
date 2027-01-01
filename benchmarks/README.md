@@ -206,3 +206,55 @@ Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_
   - `12 GB` Smart-Glasses / Phone (`LastKV-Qwen3.5-4B-Preview` INT4): `33.0 min` (Full BF16) → **`4.37 hr` (LastKV BF16) → `8.74 hr` (FP8 KV) → `15.55 hr` (INT4 KV)**
   - `24 GB` Consumer GPU (`LastKV-Qwen4-Preview` INT4): `23.7 min` → **`3.91 hr` (BF16) → `7.82 hr` (FP8) → `13.91 hr` (INT4)**
   - `80 GB` `1× H100` (`LastKV-Qwen4-Preview` BF16): `54.2 min` → **`8.99 hr` (BF16) → `17.98 hr` (FP8) → `31.97 hr` (INT4)**
+
+### 4.5 Real-World Heterogeneous VLM & Agent Serving (`ninehills/llm-perf-bench` `lite5x`, `1× & 8× H100 80GB`)
+
+End-to-end serving and Teacher-Forcing KL benchmark using [`ninehills/llm-perf-bench`](https://github.com/ninehills/llm-perf-bench) (`perfbench`) on the real-data **`lite5x`** workload (`75` sessions, `200` multi-turn requests, `60` real 1080p–2K images across 6 categories: `agent_text`, `agent_vision`, `chat_general`, `image_chat`, `long_context`, `reasoning`; SHA-256 `c514e089...`) and **`lite`** (`15` sessions for `perfbench kl`). Raw sanitized JSON: [`results/roadmap_2026/llm_perf_bench_qwen4_h100.json`](results/roadmap_2026/llm_perf_bench_qwen4_h100.json).
+
+- **Symmetric Engine Setup**: `vLLM 0.35.0` V1 (`--max-model-len 131072 --max-num-seqs 24 --gpu-memory-utilization 0.95 --enable-prefix-caching --enable-chunked-prefill --enable-auto-tool-choice --tool-call-parser qwen3_xml`), comparing **`Qwen4-35B-A3B (10L Full-KV, BF16)`**, **`LastKV-Qwen4-Preview (1L [L27], BF16)`**, and **`LastKV-Qwen4-Preview (1L [L27], BF16 + FP8 KV)`** with `0.00%` request error across all performance suites (`1× H100` direct and `8× H100` `8×TP=1` behind a prefix-sticky load balancer).
+
+#### Hybrid (`30 GDN + Full-Attn`) KV Pool Capacity (`~6.8 GiB` free HBM/GPU after `~66.4 GiB` BF16 weights)
+
+| Model Configuration | KV Cache / GPU | Total KV (`8× H100`) | Allocated KV Blocks / GPU | Max `131K` Concurrency / GPU | End-to-End Capacity Gain |
+|---|---:|---:|---:|---:|---:|
+| **`Qwen4-35B-A3B` (`10L Full-KV`, BF16)** | `274,059 tok` | `2.19M tok` | `161` (`6.49 GiB`) | `2.09×` | `1.00×` |
+| **`LastKV-Qwen4-Preview` (`1L [L27]`, BF16)** | **`697,401 tok`** | **`5.58M tok`** | **`1,128`** (`5.78 GiB`) | **`5.32×`** | **`2.54×` tokens · `7.01×` blocks** |
+| **`LastKV-Qwen4-Preview` (`1L [L27]`, FP8 KV)** | **`860,610 tok`** | **`6.88M tok`** | **`1,195`** (`5.69 GiB`) | **`6.57×`** | **`3.14×` tokens · `7.42×` blocks** |
+
+> *Why `2.54×` / `3.14×` total tokens on `80 GB` BF16 despite `10×` / `20×` global Full-Attention KV reduction:* `Qwen4-35B-A3B` is a hybrid `30 GDN + 10 Full-Attn` architecture where `~66.4 GiB` of BF16 weights leave `~6.8 GiB` free HBM per H100; vLLM's hybrid pool also allocates fixed `30`-layer GDN recurrent-state pages and `9`-layer `C=2048` local sliding-window pages alongside the shared global donor pool.
+
+#### `1× H100 80GB` Single-GPU `lite5x` Concurrency Sweep (`C = 1..24`, `0.00%` error)
+
+| Concurrency | **`Qwen4 (10L BF16)`** (`Sys TPS` · `TTFT P95` · `SLA` · `KV Hit / Max`) | **`LastKV (1L BF16)`** (`Sys TPS` · `TTFT P95` · `SLA` · `KV Hit / Max`) | **`LastKV (1L FP8 KV)`** (`Sys TPS` · `TTFT P95` · `SLA` · `KV Hit / Max`) | **Key Takeaway** |
+|---:|---|---|---|---|
+| **`C = 1`** | `170.5 tok/s` · `427 ms` · `100%` · `57.7% / 20.0%` | `151.5 tok/s` · `728 ms` · `100%` · `58.7% / 13.4%` | `144.7 tok/s` · `938 ms` · `100%` · `53.4% / 9.1%` | `-33%` to `-55%` peak KV usage; `89%` B=1 speed |
+| **`C = 4`** | `390.6 tok/s` · `1,373 ms` · `100%` · `55.4% / 36.2%` | `345.4 tok/s` · `1,667 ms` · `100%` · `48.3% / 30.2%` | `311.0 tok/s` · `2,094 ms` · `100%` · `45.0% / 19.6%` | Below KV wall (`10L` `36.2%` KV) |
+| **`C = 8`** | **`555.8 tok/s`** · `1,324 ms` · `100%` · `52.7% / 56.9%` *(Max SLA)* | `520.0 tok/s` · `1,680 ms` · `100%` · `51.0% / 46.8%` | `471.9 tok/s` · **`1,270 ms`** · `100%` · **`53.0%` / `45.8%`** | `10L` last SLA-passing point (`93.6%` TPS for `1L`) |
+| **`C = 16`** | `391.8 tok/s` · `5,449 ms` · **`88.4%` (FAIL)** · `5.0% / 96.9%` | **`438.9 tok/s` (`+12.0%`)** · **`1,899 ms` (`2.87×`↓)** · **`100%`** · **`12.3% / 92.1%`** *(Max SLA)* | **`411.2 tok/s` (`+5.0%`)** · `4,326 ms` · **`100%`** · **`18.6% / 85.1%`** *(Max SLA)* | **`2.0×` Max SLA Concurrency (`C=16` vs `C=8`), `2.5×–3.7×` higher prefix hit** |
+| **`C = 24`** | `381.9 tok/s` · `14,537 ms` · **`0.0%` (FAIL)** · `0.9% / 100.0%` | `394.4 tok/s` (`+3.3%`) · `12,563 ms` · `17.4%` · `2.0% / 99.5%` | **`409.0 tok/s` (`+7.1%`)** · **`8,003 ms` (`1.82×`↓)** · **`55.7%`** · **`4.0% / 98.5%`** | `10L` completely collapses (`0%` SLA); `1L FP8` holds `+7.1%` TPS & `1.82×` lower TTFT |
+
+#### `8× H100 80GB` (`8×TP=1` Sticky Router) `lite5x` Fixed `C=8 (200 turns)` & Sweep (`C = 1..96`, `0.00%` error)
+
+| Workload / Concurrency | **`Qwen4 (10L BF16)`** (`Sys TPS` · `Usr TPS` · `TTFT P95` · `KV Hit / Max`) | **`LastKV (1L BF16)`** (`Sys TPS` · `Usr TPS` · `TTFT P95` · `KV Hit / Max`) | **`LastKV (1L FP8 KV)`** (`Sys TPS` · `Usr TPS` · `TTFT P95` · `KV Hit / Max`) |
+|---|---|---|---|
+| **Fixed `C = 8` (`200` turns)** | `1,111.2` · `188.3` · `771 ms` · `50.5% / 9.8%` | `889.0` · `172.3` · `2,496 ms` · `50.0% / 7.4%` | `715.8` · `168.0` · `5,816 ms` · `45.4% / 7.9%` |
+| **Sweep `C = 16`** | `2,221.0` · `173.0` · `1,045 ms` · `53.9% / 14.0%` | `1,930.1` · `156.3` · `1,094 ms` · **`59.3% / 11.2%`** | `1,680.8` · `154.3` · `1,383 ms` · `56.6% / 10.3%` |
+| **Sweep `C = 32`** | `3,146.8` · `126.1` · `1,289 ms` · `50.0% / 28.0%` | `2,619.4` · `116.0` · `1,692 ms` · **`53.8% / 23.8%`** | `2,357.8` · `107.2` · `2,125 ms` · `46.9% / 20.6%` |
+| **Sweep `C = 48`** | `3,643.3` · `100.3` · `1,281 ms` · `48.6% / 42.7%` | `3,262.5` · `86.9` · `1,745 ms` · **`48.9% / 34.2%`** | `2,679.9` · `86.6` · `2,263 ms` · `44.9% / 29.9%` |
+| **Sweep `C = 64`** | `3,615.1` · `77.3` · `1,491 ms` · `42.2% / 55.7%` | **`3,400.3` (`94.1%`)** · `71.9` · `1,970 ms` · **`50.6% (+8.4 pp) / 46.1%`** | `3,139.9` · `69.1` · `2,284 ms` · `45.6% / 42.2%` |
+| **Sweep `C = 96`** | `3,656.9` · `68.3` · `1,846 ms` · `33.3% / 60.5%` | `3,315.0` (`90.7%`) · `61.2` · `2,512 ms` · `35.3% / 51.4%` | `3,237.4` (`88.5%`) · `58.7` · **`1,786 ms`** · **`40.1% (+6.8 pp) / 48.7%`** |
+
+> *Operating Envelope Note:* On `8× H100`, even `10L Full-KV` has `2.19M` tokens of total KV capacity, so the short/medium-heavy `lite5x` dataset never saturates KV (`kv_max <= 60.5%`). In that non-KV-bound regime, `LastKV 1L` sustains `90%–94%` of Full-KV peak throughput while reducing KV occupancy by `9–12 pp` and improving prefix-cache hit rates at `C=64–96` (`+6.8` to `+8.4 pp`). Under KV pressure (`1× H100` `C >= 16` above, or `128K–1M` long-horizon serving in §4.1), LastKV delivers `2.0×–6.0×` higher SLA concurrency and unlocks contexts where `10L` physically OOMs.
+
+#### Teacher-Forcing Logprob Divergence (`perfbench kl` on `lite`, vs. `Qwen4 10L Full-KV BF16`)
+
+| Category (`valid / total`) | **`LastKV (1L BF16)`** `k3` · `Top-20 KL` · `Top-1` · `PPL-R` | **`LastKV (1L FP8 KV)`** `k3` · `Top-20 KL` · `Top-1` · `PPL-R` |
+|---|---|---|
+| **Global (`13/15`, `6,429` tok, `0` NaN/Inf)** | **`0.0486` · `0.0055` · `96.32%` · `1.050`** | **`0.0513` · `0.0064` · `96.02%` · `1.048`** |
+| `reasoning` (`2/2`, `3,161` tok) | **`0.0032` · `0.0030` · `98.73%` · `1.002`** | **`0.0031` · `0.0036` · `98.51%` · `1.003`** |
+| `image_chat` (`4/4` real images, `602` tok) | **`0.0072` · `0.0074` · `97.84%` · `1.006`** | **`0.0088` · `0.0098` · `96.18%` · `1.005`** |
+| `chat_general` (`2/2`, `996` tok) | **`0.0112` · `0.0123` · `96.08%` · `1.019`** | **`0.0157` · `0.0134` · `96.49%` · `1.014`** |
+| `agent_text` (`2/2`, `169` tok) | **`0.0415` · N/A · `96.79%` · `1.068`** | **`0.0437` · N/A · `94.94%` · `1.070`** |
+| `long_context` (`3/3`, `1,501` tok) | `0.1865` · N/A · `89.83%` · `1.202` | `0.1940` · N/A · `89.60%` · `1.194` |
+
+> *Note:* `agent_vision` (`2` multi-turn tool+image baseline records in `lite.jsonl`) triggered `1` retokenization drift and `1` prompt-replay error inside `perfbench kl`'s multimodal tool-call replay (`0/2` scored); all `4/4` `image_chat` multimodal prompts evaluated with `0%` drift (`k3 = 0.0072`, `Top-1 = 97.84%`). Stacking native `FP8 KV` onto `1-KV` adds only `+0.0009` Top-20 KL and `-0.30 pp` Top-1 agreement.

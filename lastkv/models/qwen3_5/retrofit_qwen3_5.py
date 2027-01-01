@@ -685,37 +685,69 @@ class LastKVQwen3_5Model(nn.Module):
         sin: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = norm_h.shape
-        if S > 16384:
+        tile = getattr(self, "_proj_tile", 16384)
+        if S > tile:
+            use_tile_ckpt = (
+                self.retrofit_config.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+                and (norm_h.requires_grad or any(p.requires_grad for p in attn.parameters()))
+            )
             q_parts, g_parts, k_parts, v_parts = [], [], [], []
-            for s in range(0, S, 16384):
-                e = min(s + 16384, S)
+            for s in range(0, S, tile):
+                e = min(s + tile, S)
                 nh = norm_h[:, s:e, :]
-                qr, gt = torch.chunk(attn.q_proj(nh).view(B, e - s, -1, self.head_dim * 2), 2, dim=-1)
-                q_parts.append(attn.q_norm(qr.view(B, e - s, self.num_q_heads, self.head_dim)).transpose(1, 2))
-                g_parts.append(gt.reshape(B, e - s, -1))
-                k_parts.append(attn.k_norm(attn.k_proj(nh).view(B, e - s, self.num_kv_heads, self.head_dim)).transpose(1, 2))
-                v_parts.append(attn.v_proj(nh).view(B, e - s, self.num_kv_heads, self.head_dim).transpose(1, 2))
+                cs_t = cos[:, s:e, :]
+                sn_t = sin[:, s:e, :]
+
+                def _proj_tile(x_t, c_t, s_t, _attn=attn):
+                    t_len = x_t.size(1)
+                    qr, gt = torch.chunk(_attn.q_proj(x_t).view(B, t_len, -1, self.head_dim * 2), 2, dim=-1)
+                    qt = _attn.q_norm(qr.view(B, t_len, self.num_q_heads, self.head_dim)).transpose(1, 2)
+                    gt = gt.reshape(B, t_len, -1)
+                    kt = _attn.k_norm(_attn.k_proj(x_t).view(B, t_len, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+                    vt = _attn.v_proj(x_t).view(B, t_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                    qt, kt = _apply_partial_rope_bhsd(qt, kt, c_t, s_t)
+                    return qt, kt, vt, gt
+
+                if use_tile_ckpt:
+                    qt, kt, vt, gt = torch_checkpoint(_proj_tile, nh, cs_t, sn_t, use_reentrant=False)
+                else:
+                    qt, kt, vt, gt = _proj_tile(nh, cs_t, sn_t)
+                q_parts.append(qt)
+                k_parts.append(kt)
+                v_parts.append(vt)
+                g_parts.append(gt)
             q = torch.cat(q_parts, dim=2)
             gate = torch.cat(g_parts, dim=1)
             k = torch.cat(k_parts, dim=2)
             v = torch.cat(v_parts, dim=2)
             del q_parts, g_parts, k_parts, v_parts
-        else:
-            q_raw, gate = torch.chunk(attn.q_proj(norm_h).view(B, S, -1, self.head_dim * 2), 2, dim=-1)
-            gate = gate.reshape(B, S, -1)
-            q = attn.q_norm(q_raw.view(B, S, self.num_q_heads, self.head_dim)).transpose(1, 2)
-            k = attn.k_norm(attn.k_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim)).transpose(1, 2)
-            v = attn.v_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            return q, k, v, gate
+        q_raw, gate = torch.chunk(attn.q_proj(norm_h).view(B, S, -1, self.head_dim * 2), 2, dim=-1)
+        gate = gate.reshape(B, S, -1)
+        q = attn.q_norm(q_raw.view(B, S, self.num_q_heads, self.head_dim)).transpose(1, 2)
+        k = attn.k_norm(attn.k_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        v = attn.v_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q, k = _apply_partial_rope_bhsd(q, k, cos, sin)
         return q, k, v, gate
 
     @staticmethod
-    def _apply_mlp(mlp: nn.Module, x: torch.Tensor, tile: int = 8192) -> torch.Tensor:
-        """Apply SwiGLU MLP in exact sequence tiles when S > tile to avoid multi-GiB spikes."""
+    def _apply_mlp(mlp: nn.Module, x: torch.Tensor, tile: int = 8192, *, tile_ckpt: bool = False) -> torch.Tensor:
+        """Apply SwiGLU MLP in exact sequence tiles (with optional per-tile checkpointing) to avoid multi-GiB spikes."""
         S = x.size(1)
         if S <= tile:
             return mlp(x)
-        return torch.cat([mlp(x[:, s : s + tile, :]) for s in range(0, S, tile)], dim=1)
+        do_ckpt = (
+            tile_ckpt
+            and torch.is_grad_enabled()
+            and (x.requires_grad or any(p.requires_grad for p in mlp.parameters()))
+        )
+        parts: List[torch.Tensor] = []
+        for s in range(0, S, tile):
+            xs = x[:, s : min(s + tile, S), :]
+            parts.append(torch_checkpoint(mlp, xs, use_reentrant=False) if do_ckpt else mlp(xs))
+        return torch.cat(parts, dim=1)
 
     def _finish_full_layer(
         self,
@@ -723,36 +755,148 @@ class LastKVQwen3_5Model(nn.Module):
         hidden: torch.Tensor,
         attn_out_bhsd: torch.Tensor,
         gate: torch.Tensor,
+        *,
+        tile_ckpt: bool = False,
     ) -> torch.Tensor:
         B, Hq, S, D = attn_out_bhsd.shape
-        if S > 16384:
+        tile = getattr(self, "_finish_tile", 8192)
+        if S > tile:
+            do_ckpt = (
+                tile_ckpt
+                and torch.is_grad_enabled()
+                and (hidden.requires_grad or attn_out_bhsd.requires_grad or gate.requires_grad)
+            )
             h_parts: List[torch.Tensor] = []
-            for s in range(0, S, 16384):
-                e = min(s + 16384, S)
-                o_t = (
-                    attn_out_bhsd[:, :, s:e, :]
-                    .transpose(1, 2)
-                    .contiguous()
-                    .view(B, e - s, Hq * D)
-                    .to(hidden.dtype)
+            for s in range(0, S, tile):
+                e = min(s + tile, S)
+                h_s = hidden[:, s:e, :]
+                ao_s = attn_out_bhsd[:, :, s:e, :]
+                g_s = gate[:, s:e, :]
+
+                def _fin_tile(ht_in, aot_in, gt_in, _layer=layer):
+                    t_len = ht_in.size(1)
+                    o_t = (
+                        aot_in.transpose(1, 2)
+                        .contiguous()
+                        .view(B, t_len, Hq * D)
+                        .to(ht_in.dtype)
+                    )
+                    o_t = o_t * torch.sigmoid(gt_in)
+                    ht = ht_in + _layer.self_attn.o_proj(o_t)
+                    ht = ht + _layer.mlp(_layer.post_attention_layernorm(ht))
+                    return ht
+
+                h_parts.append(
+                    torch_checkpoint(_fin_tile, h_s, ao_s, g_s, use_reentrant=False)
+                    if do_ckpt
+                    else _fin_tile(h_s, ao_s, g_s)
                 )
-                o_t = o_t * torch.sigmoid(gate[:, s:e, :])
-                ht = hidden[:, s:e, :] + layer.self_attn.o_proj(o_t)
-                ht = ht + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(ht))
-                h_parts.append(ht)
             return torch.cat(h_parts, dim=1)
         o_in = attn_out_bhsd.transpose(1, 2).contiguous().view(B, S, Hq * D).to(hidden.dtype)
         o_in = o_in * torch.sigmoid(gate)
         h = hidden + layer.self_attn.o_proj(o_in)
-        h = h + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(h))
+        h = h + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(h), tile_ckpt=tile_ckpt)
         return h
 
-    def _finish_gdn_layer(self, layer: nn.Module, hidden: torch.Tensor, gdn_out: torch.Tensor) -> torch.Tensor:
+    def _finish_gdn_layer(
+        self, layer: nn.Module, hidden: torch.Tensor, gdn_out: torch.Tensor, *, tile_ckpt: bool = False
+    ) -> torch.Tensor:
         h = hidden + gdn_out
-        h = h + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(h))
+        tile = getattr(self, "_finish_tile", 8192)
+        if h.size(1) > tile and tile_ckpt and torch.is_grad_enabled():
+            parts: List[torch.Tensor] = []
+            for s in range(0, h.size(1), tile):
+                hs = h[:, s : min(s + tile, h.size(1)), :]
+                parts.append(
+                    torch_checkpoint(
+                        lambda x, _l=layer: x + _l.mlp(_l.post_attention_layernorm(x)),
+                        hs,
+                        use_reentrant=False,
+                    )
+                )
+            return torch.cat(parts, dim=1)
+        h = h + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(h), tile=tile, tile_ckpt=tile_ckpt)
         return h
 
     def _consumer_sliding_1c_attn(
+        self,
+        q: torch.Tensor,
+        k_loc: torch.Tensor,
+        v_loc: torch.Tensor,
+        k_don: Optional[torch.Tensor],
+        v_don: Optional[torch.Tensor],
+        *,
+        c_start: int,
+        k_pin: Optional[torch.Tensor] = None,
+        v_pin: Optional[torch.Tensor] = None,
+        pin_positions: Optional[torch.Tensor] = None,
+        donor_excluded_mask: Optional[torch.Tensor] = None,
+        adapter: Optional[PartialRoPEDualSubspaceAdapter] = None,
+        tile_ckpt: bool = False,
+    ) -> torch.Tensor:
+        """Exact disjoint 3-zone sliding_1c attention: Local Own (<=C) + Sink/Pinned Own + Far Donor."""
+        Q = q.size(2)
+        C = self.retrofit_config.chunk_size
+        q_tile = getattr(self, "_attn_query_tile", 16384)
+        # In trailing Split-DAG (k_loc spans [0 .. c_start + Q)), tile long Q to bound adapter/attention VRAM O(q_tile)
+        if Q > q_tile and c_start >= C and k_loc.size(2) == c_start + Q:
+            do_ckpt = (
+                tile_ckpt
+                and torch.is_grad_enabled()
+                and (q.requires_grad or k_loc.requires_grad or (k_don is not None and k_don.requires_grad))
+            )
+            out_tiles: List[torch.Tensor] = []
+            for qs in range(0, Q, q_tile):
+                qe = min(qs + q_tile, Q)
+                abs_s = c_start + qs
+                abs_e = c_start + qe
+                q_sub = q[:, :, qs:qe, :]
+                k_loc_sub = k_loc[:, :, abs_s - C : abs_e, :]
+                v_loc_sub = v_loc[:, :, abs_s - C : abs_e, :]
+                if k_don is not None and v_don is not None:
+                    don_need = min(k_don.size(2), max(0, abs_e - C))
+                    kd_sub: Optional[torch.Tensor] = k_don[:, :, :don_need, :]
+                    vd_sub: Optional[torch.Tensor] = v_don[:, :, :don_need, :]
+                else:
+                    kd_sub = vd_sub = None
+
+                def _tile_attn(qt, klt, vlt, kdt, vdt, _as=abs_s):
+                    return self._consumer_sliding_1c_attn_single_tile(
+                        qt,
+                        klt,
+                        vlt,
+                        kdt,
+                        vdt,
+                        c_start=_as,
+                        k_pin=k_pin,
+                        v_pin=v_pin,
+                        pin_positions=pin_positions,
+                        donor_excluded_mask=donor_excluded_mask,
+                        adapter=adapter,
+                    )
+
+                if do_ckpt:
+                    out_tiles.append(
+                        torch_checkpoint(_tile_attn, q_sub, k_loc_sub, v_loc_sub, kd_sub, vd_sub, use_reentrant=False)
+                    )
+                else:
+                    out_tiles.append(_tile_attn(q_sub, k_loc_sub, v_loc_sub, kd_sub, vd_sub))
+            return torch.cat(out_tiles, dim=2)
+        return self._consumer_sliding_1c_attn_single_tile(
+            q,
+            k_loc,
+            v_loc,
+            k_don,
+            v_don,
+            c_start=c_start,
+            k_pin=k_pin,
+            v_pin=v_pin,
+            pin_positions=pin_positions,
+            donor_excluded_mask=donor_excluded_mask,
+            adapter=adapter,
+        )
+
+    def _consumer_sliding_1c_attn_single_tile(
         self,
         q: torch.Tensor,
         k_loc: torch.Tensor,
@@ -1208,16 +1352,25 @@ class LastKVQwen3_5Model(nn.Module):
                 d: (torch.cat([x[0] for x in donor_hist[d]], dim=2), torch.cat([x[1] for x in donor_hist[d]], dim=2))
                 for d in self.donor_layers
             }
+            use_sub_tile_ckpt = bool(use_ckpt and S > getattr(self, "_split_dag_subckpt_min_s", 32768))
             for l_idx in range(chunk_end_layer, self.num_layers):
                 layer = self.text_model.layers[l_idx]
                 if self.layer_types[l_idx] == "linear_attention":
-                    def _tr_gdn(h, _layer=layer):
-                        gout, _, _ = self._run_gdn(_layer.linear_attn, _layer.input_layernorm(h), return_state=False)
-                        return self._finish_gdn_layer(_layer, h, gout)
+                    if use_sub_tile_ckpt:
+                        gout = torch_checkpoint(
+                            lambda h, _l=layer: self._run_gdn(_l.linear_attn, _l.input_layernorm(h), return_state=False)[0],
+                            hidden_mid,
+                            use_reentrant=False,
+                        )
+                        hidden_mid = self._finish_gdn_layer(layer, hidden_mid, gout, tile_ckpt=True)
+                    else:
+                        def _tr_gdn(h, _layer=layer):
+                            gout, _, _ = self._run_gdn(_layer.linear_attn, _layer.input_layernorm(h), return_state=False)
+                            return self._finish_gdn_layer(_layer, h, gout)
 
-                    hidden_mid = (
-                        torch_checkpoint(_tr_gdn, hidden_mid, use_reentrant=False) if use_ckpt else _tr_gdn(hidden_mid)
-                    )
+                        hidden_mid = (
+                            torch_checkpoint(_tr_gdn, hidden_mid, use_reentrant=False) if use_ckpt else _tr_gdn(hidden_mid)
+                        )
                 else:
                     d_id = self.consumer_to_donor[l_idx]
                     k_don_full, v_don_full = donor_kv_full[d_id]
@@ -1225,7 +1378,7 @@ class LastKVQwen3_5Model(nn.Module):
                     lam_l = float((anneal_lambda_map or {}).get(l_idx, 1.0))
                     t_ao_tr = t_attn_map.get(l_idx) if (lam_l > 0.0 and deep_start < S) else None
 
-                    def _tr_full(h, kd, vd, tao_t, _layer=layer, _ad=adapter, _lam=lam_l):
+                    def _tr_full(h, kd, vd, tao_t, _layer=layer, _ad=adapter, _lam=lam_l, _sub=use_sub_tile_ckpt):
                         q, k_own, v_own, gate = self._project_full_attn(
                             _layer.self_attn, _layer.input_layernorm(h), cos_full, sin_full
                         )
@@ -1247,7 +1400,7 @@ class LastKVQwen3_5Model(nn.Module):
                                 window_size=None,
                                 softmax_scale=self.scaling,
                             ).transpose(1, 2)
-                            # Tail tokens [C .. S): exact 3-zone sliding_1c
+                            # Tail tokens [C .. S): exact 3-zone sliding_1c (per-tile checkpointed when S > 32K)
                             keep_pin = torch.zeros(S, dtype=torch.bool, device=q.device)
                             if sink > 0:
                                 keep_pin[: min(sink, S)] = True
@@ -1272,6 +1425,7 @@ class LastKVQwen3_5Model(nn.Module):
                                 pin_positions=p_idx,
                                 donor_excluded_mask=pin_mask_global,
                                 adapter=_ad,
+                                tile_ckpt=_sub,
                             )
                             attn_lkv = torch.cat([out_head, out_tail], dim=2)
                             if _lam < 1.0:
@@ -1300,9 +1454,9 @@ class LastKVQwen3_5Model(nn.Module):
                             tr_al = num_acc / (den_acc + 1e-6)
                         else:
                             tr_al = h.new_zeros((), dtype=torch.float32)
-                        return self._finish_full_layer(_layer, h, attn_out, gate), tr_al
+                        return self._finish_full_layer(_layer, h, attn_out, gate, tile_ckpt=_sub), tr_al
 
-                    if use_ckpt:
+                    if use_ckpt and not use_sub_tile_ckpt:
                         hidden_mid, tr_aloss = torch_checkpoint(
                             _tr_full, hidden_mid, k_don_full, v_don_full, t_ao_tr, use_reentrant=False
                         )

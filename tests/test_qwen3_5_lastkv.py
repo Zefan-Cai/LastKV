@@ -218,3 +218,49 @@ def test_qwen3_5_chunked_kl_with_agentic_ce_weights() -> None:
     assert torch.allclose(out0["kl_loss"], out1["kl_loss"], atol=1e-5)
     out1["loss"].backward()
     assert s_h.grad is not None and torch.isfinite(s_h.grad).all()
+
+
+def test_qwen3_5_long_tiled_split_dag_parity_and_grad() -> None:
+    """Per-tile checkpointed Split-DAG (used at 131K/256K) must match untiled forward & backward gradients."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(23)
+    base_ref = _tiny_qwen3_5_model(device)
+    base_tiled = _tiny_qwen3_5_model(device)
+    base_tiled.load_state_dict(base_ref.state_dict())
+
+    m_ref = retrofit_qwen3_5(
+        base_ref,
+        LastKVQwen3_5Config(
+            donor_layers=(3,), chunk_size=16, sink_tokens=4, dyn_rank=8, gated_dyn=True, use_fla_gdn=False, gradient_checkpointing=False
+        ),
+    )
+    m_tiled = retrofit_qwen3_5(
+        base_tiled,
+        LastKVQwen3_5Config(
+            donor_layers=(3,), chunk_size=16, sink_tokens=4, dyn_rank=8, gated_dyn=True, use_fla_gdn=False, gradient_checkpointing=True
+        ),
+    )
+    m_tiled.adapters.load_state_dict(m_ref.adapters.state_dict())
+    # Force all sub-tile checkpoint paths at small S=64
+    m_tiled._proj_tile = 16
+    m_tiled._finish_tile = 16
+    m_tiled._attn_query_tile = 16
+    m_tiled._split_dag_subckpt_min_s = 32
+
+    x = torch.randint(0, 256, (1, 64), device=device)
+    m_ref.train()
+    m_tiled.train()
+    h_ref = m_ref.forward_hidden(x)
+    h_tiled = m_tiled.forward_hidden(x)
+    assert torch.allclose(h_ref, h_tiled, atol=1e-5, rtol=1e-5)
+
+    h_ref.pow(2).mean().backward()
+    h_tiled.pow(2).mean().backward()
+    assert torch.allclose(m_ref.adapters["7"].mv.grad, m_tiled.adapters["7"].mv.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(m_ref.adapters["7"].dyno_w2.grad, m_tiled.adapters["7"].dyno_w2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(
+        m_ref.text_model.layers[7].mlp.down_proj.weight.grad,
+        m_tiled.text_model.layers[7].mlp.down_proj.weight.grad,
+        atol=1e-4,
+        rtol=1e-4,
+    )
