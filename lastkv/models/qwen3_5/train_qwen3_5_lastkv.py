@@ -51,16 +51,41 @@ except Exception:
 
 
 class FP32MasterAdamW:
-    """Zero-spike FP32 master-weight AdamW for BF16 params (eliminates BF16 update underflow)."""
+    """Zero-spike rank-sharded FP32 master-weight AdamW for BF16 params (eliminates BF16 update underflow).
 
-    def __init__(self, param_groups: List[dict], betas: Tuple[float, float] = (0.9, 0.95), eps: float = 1e-8):
+    When ``world_size > 1`` and ``torch.distributed`` is initialized, partitions FP32 master weights
+    and Adam moments round-robin across ranks (``param_idx % world_size == rank``), reducing per-GPU
+    optimizer memory by ``world_size``x (e.g. 48 GiB -> 6 GiB on 8 GPUs) and broadcasting updated
+    parameters from each owner rank after ``step()``.
+    """
+
+    def __init__(
+        self,
+        param_groups: List[dict],
+        betas: Tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
         self.betas = betas
         self.eps = eps
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
         self._step = 0
         self.param_groups: List[dict] = [dict(g) for g in param_groups]
         self._state: Dict[int, Dict[str, torch.Tensor]] = {}
+        self._owner: Dict[int, int] = {}
+        p_idx = 0
+        for g in self.param_groups:
+            for p in g["params"]:
+                self._owner[id(p)] = p_idx % self.world_size
+                p_idx += 1
         self._bf16_count = sum(
             1 for g in self.param_groups for p in g["params"] if p.dtype != torch.float32
+        )
+        self._owned_count = sum(
+            1 for g in self.param_groups for p in g["params"] if self._owner[id(p)] == self.rank
         )
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -78,17 +103,22 @@ class FP32MasterAdamW:
         bc1 = 1.0 - (b1 ** self._step)
         bc2 = 1.0 - (b2 ** self._step)
         inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
+        use_dist = self.world_size > 1 and dist.is_initialized()
         for g in self.param_groups:
             lr = float(g["lr"])
             wd = float(g.get("weight_decay", 0.0))
             step_size = lr / bc1
             for p in g["params"]:
+                pid = id(p)
+                owner = self._owner.get(pid, 0)
                 if p.grad is None:
+                    continue
+                if owner != self.rank:
+                    p.grad = None
                     continue
                 loc = p.data
                 grad_f = p.grad.float()
                 p.grad = None
-                pid = id(p)
                 st = self._state.get(pid)
                 if st is None:
                     st = {
@@ -109,6 +139,10 @@ class FP32MasterAdamW:
                 if "master" in st:
                     loc.copy_(w.to(loc.dtype))
                 del grad_f, denom
+        if use_dist:
+            for g in self.param_groups:
+                for p in g["params"]:
+                    dist.broadcast(p.data, src=self._owner.get(id(p), 0))
 
 
 def _chunked_deep_topk_kl_and_ce(
@@ -123,9 +157,10 @@ def _chunked_deep_topk_kl_and_ce(
     ce_weight: float = 0.15,
     ce_chunk_tokens: int = 2048,
     token_weights: Optional[torch.Tensor] = None,
+    ce_token_weights: Optional[torch.Tensor] = None,
     ignore_index: int = -100,
 ) -> Dict[str, torch.Tensor]:
-    """Memory-bounded ``O(chunk * V)`` exact (K+1)-bucket Deep-Chunk Forward KL + CE loss."""
+    """Memory-bounded ``O(chunk * V)`` exact (K+1)-bucket Deep-Chunk Forward KL + masked CE loss."""
     B, S, H = student_hidden.shape
     device = student_hidden.device
     pos = torch.arange(S, device=device, dtype=torch.long).unsqueeze(0).expand(B, S)
@@ -140,6 +175,15 @@ def _chunked_deep_topk_kl_and_ce(
     w_flat = (pos_w * valid).reshape(-1)
     denom = w_flat.sum().clamp_min(1.0)
 
+    if ce_token_weights is not None:
+        cw_flat = (ce_token_weights.to(device=device, dtype=torch.float32) * valid).reshape(-1)
+        ce_denom = cw_flat.sum().clamp_min(1.0)
+        run_ce = bool(ce_weight > 0.0 and float(cw_flat.sum().item()) > 0.0)
+    else:
+        cw_flat = w_flat
+        ce_denom = denom
+        run_ce = bool(ce_weight > 0.0)
+
     h_flat = student_hidden.reshape(-1, H)
     y_flat = target_ids.reshape(-1)
     ti_flat = teacher_top_idx.reshape(-1, teacher_top_idx.size(-1))
@@ -152,7 +196,7 @@ def _chunked_deep_topk_kl_and_ce(
     deep_w_total = torch.where(pos >= 2 * int(chunk_size), valid, torch.zeros_like(valid)).sum().clamp_min(1.0)
     is_deep_flat = (pos >= 2 * int(chunk_size)).reshape(-1).float() * valid.reshape(-1)
 
-    def _chunk_fn(hc, yc, wc, dc, tic, tlc, w_lm):
+    def _chunk_fn(hc, yc, wc, cwc, dc, tic, tlc, w_lm):
         logits = F.linear(hc, w_lm).float()
         lse = torch.logsumexp(logits, dim=-1)
         s_top_lp = logits.gather(-1, tic.long()) - lse.unsqueeze(-1)
@@ -166,10 +210,10 @@ def _chunked_deep_topk_kl_and_ce(
         kl_tok = ((p_t * (tl_f - s_top_lp)).sum(dim=-1) + p_t_rest * (lp_t_rest - lp_s_rest)).clamp_min(0.0)
         kl_sum = (kl_tok * wc).sum()
         deep_kl_sum = (kl_tok.detach() * dc).sum()
-        if ce_weight > 0.0:
+        if run_ce:
             safe_y = torch.where(yc != ignore_index, yc, torch.zeros_like(yc))
             ce_tok = -(logits.gather(-1, safe_y.unsqueeze(-1)).squeeze(-1) - lse)
-            ce_sum = (ce_tok * wc).sum()
+            ce_sum = (ce_tok * cwc).sum()
         else:
             ce_sum = kl_sum.new_zeros(())
         return kl_sum, ce_sum, deep_kl_sum
@@ -182,6 +226,7 @@ def _chunked_deep_topk_kl_and_ce(
                 h_flat[s:e],
                 y_flat[s:e],
                 w_flat[s:e],
+                cw_flat[s:e],
                 is_deep_flat[s:e],
                 ti_flat[s:e],
                 tl_flat[s:e],
@@ -190,17 +235,17 @@ def _chunked_deep_topk_kl_and_ce(
             )
         else:
             ks, cs, dks = _chunk_fn(
-                h_flat[s:e], y_flat[s:e], w_flat[s:e], is_deep_flat[s:e], ti_flat[s:e], tl_flat[s:e], lm_head_weight
+                h_flat[s:e], y_flat[s:e], w_flat[s:e], cw_flat[s:e], is_deep_flat[s:e], ti_flat[s:e], tl_flat[s:e], lm_head_weight
             )
         kl_parts.append(ks)
         ce_parts.append(cs)
         deep_kl_parts.append(dks)
 
     kl_loss = torch.stack(kl_parts).sum() / denom
-    ce_loss = torch.stack(ce_parts).sum() / denom
+    ce_loss = torch.stack(ce_parts).sum() / ce_denom if run_ce else kl_loss.new_zeros(())
     deep_kl = torch.stack(deep_kl_parts).sum() / deep_w_total
     return {
-        "loss": kl_loss + float(ce_weight) * ce_loss,
+        "loss": kl_loss + (float(ce_weight) * ce_loss if run_ce else 0.0),
         "kl_loss": kl_loss.detach(),
         "deep_kl": deep_kl.detach(),
         "ce_loss": ce_loss.detach(),
@@ -218,8 +263,9 @@ def _configure_param_groups(
     dyn_lr: Optional[float] = None,
     donor_write_lr: Optional[float] = None,
     gdn_lr: Optional[float] = None,
+    mlp_lr: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int], int, int]:
-    """Configure frozen/trainable modules with separate LRs (embed, lm_head, visual, MLPs stay frozen)."""
+    """Configure frozen/trainable modules with separate LRs (embed, lm_head, visual stay frozen)."""
     for p in model.parameters():
         p.requires_grad_(False)
 
@@ -281,7 +327,8 @@ def _configure_param_groups(
     if gdn_params:
         groups.append({"params": gdn_params, "lr": eff_gdn_lr, "weight_decay": 0.01, "name": "gdn_attn"})
     if mlp_params:
-        groups.append({"params": mlp_params, "lr": float(lr) * 0.25, "weight_decay": 0.01, "name": "mlp"})
+        eff_mlp_lr = float(mlp_lr) if mlp_lr is not None else float(lr) * 0.5
+        groups.append({"params": mlp_params, "lr": eff_mlp_lr, "weight_decay": 0.01, "name": "mlp"})
 
     counts = {g["name"]: sum(p.numel() for p in g["params"]) for g in groups}
     n_train = sum(counts.values())
@@ -373,15 +420,22 @@ class MultiSourceLongDataStreamer:
                     continue
         return ""
 
-    def _read_jsonl_ids(self) -> List[int]:
+    def _read_jsonl_record(self) -> Tuple[List[int], Optional[List[float]]]:
         if not self._jsonl_index:
-            return []
-        for _ in range(12):
+            return [], None
+        for _ in range(24):
             fp, off = self.rng.choice(self._jsonl_index)
             try:
                 with open(fp, "rb") as fh:
                     fh.seek(off)
                     obj = json.loads(fh.readline().decode("utf-8", errors="ignore"))
+                # Filter out negative/failed trajectories when reward metadata is present
+                if "reward" in obj and obj["reward"] is not None:
+                    try:
+                        if float(obj["reward"]) < 0.99:
+                            continue
+                    except Exception:
+                        pass
                 if "ids" in obj and isinstance(obj["ids"], list):
                     ids = [int(x) for x in obj["ids"]]
                 elif "input_ids" in obj and isinstance(obj["input_ids"], list):
@@ -390,11 +444,20 @@ class MultiSourceLongDataStreamer:
                     ids = self.tok.encode(obj["text"], add_special_tokens=False)
                 else:
                     continue
-                if len(ids) >= 512:
-                    return ids
+                if len(ids) < 512:
+                    continue
+                raw_w = obj.get("weights")
+                ws: Optional[List[float]] = None
+                if isinstance(raw_w, list) and len(raw_w) in (len(ids) - 1, len(ids)):
+                    ws = [float(v) for v in (raw_w[1:] if len(raw_w) == len(ids) else raw_w)]
+                return ids, ws
             except Exception:
                 continue
-        return []
+        return [], None
+
+    def _read_jsonl_ids(self) -> List[int]:
+        ids, _ = self._read_jsonl_record()
+        return ids
 
     def _fill_general_ids(self, target_len: int) -> List[int]:
         out: List[int] = []
@@ -445,33 +508,46 @@ class MultiSourceLongDataStreamer:
         sink_tokens: int,
         chunk_size: int,
         recall_weight: float,
-    ) -> Tuple[List[int], List[float], str]:
-        """Synthesize pure-donor cross-chunk recall: (1) MK/MV/MQ NIAH, (2) 4-hop VT, (3) Dynamic Tool Schema."""
+    ) -> Tuple[List[int], List[float], List[float], str]:
+        """Synthesize 6-task RULER + dynamic tool-schema pure-donor recall (50% non-thinking, 50% bounded-thinking)."""
         L = self.seq_len
         base_ids = self._fill_general_ids(L)
         lo = sink_tokens + 64
-        hi = max(lo + 512, L - chunk_size - 384)
+        hi = max(lo + 512, L - chunk_size - 512)
         mode = self.rng.random()
+        use_think = self.rng.random() < 0.50
 
-        if mode < 0.45:
-            # Mode A: Multi-Key / Multi-Value / Multi-Query NIAH across uniform donor depths
-            n_needles = self.rng.randint(4, 10)
+        if mode < 0.28:
+            # Mode A: Multi-Key / Multi-Query NIAH (14 needles including decoys across full donor depth)
+            n_needles = self.rng.randint(10, 16)
             span = max(64, (hi - lo) // n_needles)
             needles: List[Tuple[str, str, str]] = []
             for ni in range(n_needles):
-                tag = f"RECORD_{self.rng.choice(['ALPHA','BETA','GAMMA','DELTA','THETA','OMEGA','NOVA','APEX'])}_{self.rng.randint(100,999)}"
-                val = f"{self.rng.randint(100000, 999999)}-{self.rng.choice(['KX','MZ','QR','VT','PL'])}{self.rng.randint(10,99)}"
-                snip = f"\n[ARCHIVE NOTE] The verified secret code for {tag} is {val}.\n"
+                adj = self.rng.choice(["amber", "cobalt", "crimson", "emerald", "ivory", "quartz", "silver", "velvet", "zealous", "topaz"])
+                noun = self.rng.choice(["anchor", "beacon", "compass", "falcon", "harbor", "lantern", "meadow", "prism", "summit", "timber"])
+                tag = f"{adj}-{noun}-{self.rng.randint(100,999)}"
+                val = str(self.rng.randint(1000000, 9999999))
+                snip = f"\nOne of the special magic numbers for {tag} is: {val}.\n"
                 needles.append((tag, val, snip))
             ask_order = list(needles)
             self.rng.shuffle(ask_order)
-            ask_order = ask_order[: self.rng.randint(3, min(6, n_needles))]
-            q_str = (
-                "\n<|im_start|>user\nWithout re-reading, list the exact verbatim verified secret codes recorded earlier for "
-                + ", ".join(t for t, _, _ in ask_order)
-                + " (one per line as `key=value`).<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
-            )
-            a_str = "\n".join(f"{t}={v}" for t, v, _ in ask_order) + "<|im_end|>\n"
+            ask_order = ask_order[: self.rng.randint(1, 4)]
+            if len(ask_order) == 1:
+                t0, v0, _ = ask_order[0]
+                q_body = f"What is the special magic number for {t0} mentioned in the provided text? Reply with ONLY the exact number."
+                ans_final = v0
+                think_body = f"Locate the magic number for {t0} in the text: found {v0}."
+            else:
+                q_body = (
+                    "What are the special magic numbers for the following keys mentioned in the provided text: "
+                    + ", ".join(t for t, _, _ in ask_order)
+                    + "? Reply with ONLY the numbers in order, separated by commas."
+                )
+                ans_final = ", ".join(v for _, v, _ in ask_order)
+                think_body = "Locate each requested key: " + "; ".join(f"{t}={v}" for t, v, _ in ask_order) + "."
+            th = f"<think>\n{think_body}\n</think>\n" if use_think else "<think>\n</think>\n"
+            q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
+            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
             a_ids = self.tok.encode(a_str, add_special_tokens=False)
             tail = q_ids + a_ids
@@ -481,32 +557,63 @@ class MultiSourceLongDataStreamer:
                 pos = min(lo + ni * span + self.rng.randint(0, max(span // 2, 1)), len(seq) - len(ins) - 1)
                 if pos > 0:
                     seq[pos : pos + len(ins)] = ins
-            tag_name = "RCL-NIAH"
-        elif mode < 0.80:
-            # Mode B: 4-Hop Variable Tracking (VT 4-hop) across 4 separated donor chunks
+            tag_name = "RCL-MKMQ"
+        elif mode < 0.44:
+            # Mode B: Multi-Value NIAH (4 distinct values for the same key at 4 separated donor depths)
+            key_name = f"{self.rng.choice(['solar','lunar','frost','coral','obsidian'])}-{self.rng.choice(['ridge','crest','grove','spire'])}-{self.rng.randint(100,999)}"
+            vals = [str(self.rng.randint(1000000, 9999999)) for _ in range(4)]
+            decoy_key = f"decoy-vault-{self.rng.randint(100,999)}"
+            snips = [f"\nOne of the special magic numbers for {key_name} is: {v}.\n" for v in vals]
+            snips.insert(2, f"\nOne of the special magic numbers for {decoy_key} is: {self.rng.randint(1000000,9999999)}.\n")
+            span = max(64, (hi - lo) // len(snips))
+            q_body = f"What are ALL the special magic numbers for {key_name} mentioned in the provided text? Reply with ONLY the numbers separated by commas."
+            ans_final = ", ".join(vals)
+            th = f"<think>\nCollect all four numbers for {key_name}: {ans_final}.\n</think>\n" if use_think else "<think>\n</think>\n"
+            q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
+            a_str = f"{th}{ans_final}<|im_end|>\n"
+            q_ids = self.tok.encode(q_str, add_special_tokens=False)
+            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            tail = q_ids + a_ids
+            seq = list(base_ids[: max(L - len(tail), 1)])
+            for si, snip in enumerate(snips):
+                ins = self.tok.encode(snip, add_special_tokens=False)
+                pos = min(lo + si * span + self.rng.randint(0, max(span // 3, 1)), len(seq) - len(ins) - 1)
+                if pos > 0:
+                    seq[pos : pos + len(ins)] = ins
+            tag_name = "RCL-MV"
+        elif mode < 0.72:
+            # Mode C: 4-Hop Variable Tracking (RULER exact VAR XX## format + 6 decoy chains)
             val = str(self.rng.randint(10000, 99999))
-            var_names = [
-                f"{self.rng.choice(['VAR','NODE','REG','SLOT','KEY'])}_{chr(65 + i)}{self.rng.randint(10, 99)}"
-                for i in range(5)
+            used = set()
+            def _mk_var() -> str:
+                while True:
+                    v = f"{chr(self.rng.randint(65,90))}{chr(self.rng.randint(65,90))}{self.rng.randint(10,99)}"
+                    if v not in used:
+                        used.add(v)
+                        return v
+            chain = [_mk_var() for _ in range(4)]
+            events: List[str] = [
+                f"\nVAR {chain[0]} = {val}\n",
+                f"\nVAR {chain[1]} = VAR {chain[0]}\n",
+                f"\nVAR {chain[2]} = VAR {chain[1]}\n",
+                f"\nVAR {chain[3]} = VAR {chain[2]}\n",
             ]
-            # Distractor chain with a different value
-            dval = str(self.rng.randint(10000, 99999))
-            dvars = [f"AUX_{chr(75 + i)}{self.rng.randint(10, 99)}" for i in range(3)]
-            events = [
-                f"\nAssign {var_names[0]} = {val}.\n",
-                f"\nAssign {dvars[0]} = {dval}.\n",
-                f"\nAssign {var_names[1]} = {var_names[0]}.\n",
-                f"\nAssign {var_names[2]} = {var_names[1]}.\n",
-                f"\nAssign {dvars[1]} = {dvars[0]}.\n",
-                f"\nAssign {var_names[3]} = {var_names[2]}.\n",
-                f"\nAssign {var_names[4]} = {var_names[3]}.\n",
-            ]
+            for _ in range(6):
+                dv = str(self.rng.randint(10000, 99999))
+                if dv == val:
+                    dv = str(int(val) + 1)
+                d0, d1 = _mk_var(), _mk_var()
+                events.insert(self.rng.randint(0, len(events)), f"\nVAR {d0} = {dv}\n")
+                events.insert(self.rng.randint(0, len(events)), f"\nVAR {d1} = VAR {d0}\n")
             span = max(64, (hi - lo) // len(events))
-            q_str = (
-                f"\n<|im_start|>user\nFind all variables assigned the value {val} through the chain of assignments above, "
-                f"and state the final value of {var_names[4]}.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+            q_body = f"Find all variables that are assigned the value {val} in the text above. Reply with ONLY the variable names (e.g. VAR XX00) separated by commas."
+            ans_final = ", ".join(f"VAR {v}" for v in chain)
+            th = (
+                f"<think>\nTrace {val}: VAR {chain[0]}={val} -> VAR {chain[1]} -> VAR {chain[2]} -> VAR {chain[3]}.\n</think>\n"
+                if use_think else "<think>\n</think>\n"
             )
-            a_str = f"Variables with value {val}: " + ", ".join(var_names) + f". Final value of {var_names[4]} is {val}.<|im_end|>\n"
+            q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
+            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
             a_ids = self.tok.encode(a_str, add_special_tokens=False)
             tail = q_ids + a_ids
@@ -517,8 +624,37 @@ class MultiSourceLongDataStreamer:
                 if pos > 0:
                     seq[pos : pos + len(ins)] = ins
             tag_name = "RCL-VT4"
+        elif mode < 0.86:
+            # Mode D: Common Word Frequency Extraction (CWE: 3 target words x 24 vs 20 distractors x 3)
+            pool = [
+                "albatross", "basilisk", "cinnabar", "diadem", "epilogue", "gossamer", "hyacinth", "indigo",
+                "jonquil", "lichen", "madrigal", "nectar", "origami", "parapet", "quiver", "rosette",
+                "safflower", "talisman", "umbrella", "vesper", "wisteria", "zeppelin", "anemone", "brigantine",
+                "chalice", "dolphin", "estuary", "flamingo", "glacier", "halcyon",
+            ]
+            self.rng.shuffle(pool)
+            targets = pool[:3]
+            distractors = pool[3:23]
+            occs = [w for w in targets for _ in range(24)] + [w for w in distractors for _ in range(3)]
+            self.rng.shuffle(occs)
+            span = max(32, (hi - lo) // len(occs))
+            q_body = "What are the 3 most common special tag words appearing in [WORD: ...] markers in the text above? Reply with ONLY the 3 words separated by commas."
+            ans_final = ", ".join(targets)
+            th = f"<think>\nMost frequent marker words are {ans_final}.\n</think>\n" if use_think else "<think>\n</think>\n"
+            q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
+            a_str = f"{th}{ans_final}<|im_end|>\n"
+            q_ids = self.tok.encode(q_str, add_special_tokens=False)
+            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            tail = q_ids + a_ids
+            seq = list(base_ids[: max(L - len(tail), 1)])
+            for oi, w_str in enumerate(occs):
+                ins = self.tok.encode(f" [WORD: {w_str}] ", add_special_tokens=False)
+                pos = min(lo + oi * span + self.rng.randint(0, max(span // 2, 1)), len(seq) - len(ins) - 1)
+                if pos > 0:
+                    seq[pos : pos + len(ins)] = ins
+            tag_name = "RCL-CWE"
         else:
-            # Mode C: Mid-turn Dynamic Tool-Schema Injection (R01 BFCL multi-turn tool recall)
+            # Mode E: Mid-turn Dynamic Tool-Schema Injection (R01 BFCL multi-turn tool recall)
             t_name = f"dispatch_{self.rng.choice(['ledger','inventory','telemetry','audit','shipping'])}_{self.rng.randint(10,99)}"
             arg1 = self.rng.choice(["account_id", "batch_code", "cluster_key", "invoice_ref"])
             arg2 = self.rng.choice(["priority", "region", "mode"])
@@ -544,9 +680,10 @@ class MultiSourceLongDataStreamer:
             )
             q_str = (
                 f"\n<|im_start|>user\nNow invoke the newly unlocked tool `{t_name}` with {arg1}={v1} and {arg2}={v2}.<|im_end|>\n"
-                f"<|im_start|>assistant\n<think>\n</think>\n"
+                f"<|im_start|>assistant\n"
             )
-            a_str = f"<tool_call>\n{json.dumps({'name': t_name, 'arguments': {arg1: v1, arg2: v2}})}\n</tool_call><|im_end|>\n"
+            th = f"<think>\nInvoke {t_name} with {arg1}={v1}, {arg2}={v2}.\n</think>\n" if use_think else "<think>\n</think>\n"
+            a_str = f"{th}<tool_call>\n{json.dumps({'name': t_name, 'arguments': {arg1: v1, arg2: v2}})}\n</tool_call><|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
             a_ids = self.tok.encode(a_str, add_special_tokens=False)
             tail = q_ids + a_ids
@@ -560,11 +697,13 @@ class MultiSourceLongDataStreamer:
         seq = (seq + tail)[:L]
         if len(seq) < L:
             seq.extend([self.eos_id] * (L - len(seq)))
-        w = [0.15] * (L - 1)
+        kl_w = [0.15] * (L - 1)
+        ce_w = [0.0] * (L - 1)
         ans_start = max(len(seq) - len(a_ids) - 1, 0)
         for idx in range(ans_start, L - 1):
-            w[idx] = float(recall_weight)
-        return seq, w, tag_name
+            kl_w[idx] = float(recall_weight)
+            ce_w[idx] = 1.0
+        return seq, kl_w, ce_w, tag_name
 
     def sample(
         self,
@@ -576,12 +715,13 @@ class MultiSourceLongDataStreamer:
         recall_weight: float = 6.0,
         agentic_ratio: float = 0.40,
         ctx_weight: float = 0.15,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], str]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], str]:
         if recall_mix_ratio > 0.0 and self.rng.random() < recall_mix_ratio:
-            seq, w, tag = self._sample_pure_donor_recall(sink_tokens, chunk_size, recall_weight)
+            seq, kl_w, ce_w, tag = self._sample_pure_donor_recall(sink_tokens, chunk_size, recall_weight)
             return (
                 torch.tensor([seq], dtype=torch.long, device=device),
-                torch.tensor([w], dtype=torch.float32, device=device),
+                torch.tensor([kl_w], dtype=torch.float32, device=device),
+                torch.tensor([ce_w], dtype=torch.float32, device=device),
                 tag,
             )
 
@@ -591,28 +731,40 @@ class MultiSourceLongDataStreamer:
 
         if use_jsonl:
             seq: List[int] = []
+            ce_mask: List[float] = []
             while len(seq) < self.seq_len:
-                ids = self._read_jsonl_ids()
+                ids, raw_w = self._read_jsonl_record()
                 if not ids:
                     break
+                if raw_w is None:
+                    raw_w = [1.0 if x > 0.5 else 0.0 for x in self._assistant_token_weights(ids, ctx_weight=0.0)]
                 if len(ids) > self.seq_len:
                     max_off = len(ids) - self.seq_len
                     off = max_off if self.rng.random() < 0.45 else self.rng.randint(0, max_off)
                     ids = ids[off : off + self.seq_len]
+                    raw_w = raw_w[off : off + self.seq_len - 1]
                 seq.extend(ids)
+                ce_mask.extend(raw_w)
                 seq.append(self.eos_id)
+                ce_mask.extend([0.0, 0.0])
             if len(seq) < self.seq_len:
-                seq.extend(self._fill_general_ids(self.seq_len - len(seq)))
+                pad_n = self.seq_len - len(seq)
+                seq.extend(self._fill_general_ids(pad_n))
+                ce_mask.extend([0.0] * pad_n)
             seq = seq[: self.seq_len]
-            w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
+            ce_mask = (ce_mask + [0.0] * (self.seq_len - 1))[: self.seq_len - 1]
+            kl_w = [1.0 if cm > 0.0 else float(ctx_weight) for cm in ce_mask]
+            if sum(1 for cm in ce_mask if cm > 0.0) < 32:
+                kl_w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
             return (
                 torch.tensor([seq], dtype=torch.long, device=device),
-                torch.tensor([w], dtype=torch.float32, device=device),
+                torch.tensor([kl_w], dtype=torch.float32, device=device),
+                torch.tensor([ce_mask], dtype=torch.float32, device=device),
                 "AGT",
             )
 
         seq = self._fill_general_ids(self.seq_len)
-        return torch.tensor([seq], dtype=torch.long, device=device), None, "GEN"
+        return torch.tensor([seq], dtype=torch.long, device=device), None, None, "GEN"
 
 
 @torch.no_grad()
@@ -821,6 +973,7 @@ def main() -> None:
     ap.add_argument("--dyn-lr", type=float, default=None)
     ap.add_argument("--donor-write-lr", type=float, default=None)
     ap.add_argument("--gdn-lr", type=float, default=None)
+    ap.add_argument("--mlp-lr", type=float, default=None)
     ap.add_argument("--fp32-master-opt", action="store_true")
     ap.add_argument("--ols-init", action="store_true")
     ap.add_argument("--two-phase-anneal", action="store_true")
@@ -831,6 +984,7 @@ def main() -> None:
     ap.add_argument("--deep-chunk-weight", type=float, default=4.0)
     ap.add_argument("--attn-loss-weight", type=float, default=1.0)
     ap.add_argument("--ce-weight", type=float, default=0.15)
+    ap.add_argument("--agentic-ce-weight", type=float, default=0.0, help="Assistant-masked CE weight on verified reward=1.0 trajectories & recall answers")
     ap.add_argument("--recall-mix-ratio", type=float, default=0.25)
     ap.add_argument("--recall-weight", type=float, default=6.0)
     ap.add_argument("--agentic-ratio", type=float, default=0.40)
@@ -900,6 +1054,7 @@ def main() -> None:
         dyn_lr=args.dyn_lr,
         donor_write_lr=args.donor_write_lr,
         gdn_lr=args.gdn_lr,
+        mlp_lr=args.mlp_lr,
     )
 
     streamer = MultiSourceLongDataStreamer(
@@ -942,9 +1097,13 @@ def main() -> None:
 
     base_lrs = [float(g["lr"]) for g in param_groups]
     if args.fp32_master_opt:
-        optimizer: Any = FP32MasterAdamW(param_groups, betas=(0.9, 0.95))
+        optimizer: Any = FP32MasterAdamW(param_groups, betas=(0.9, 0.95), rank=rank, world_size=world_size)
         if rank == 0:
-            print(f"[LastKV-Opt] FP32MasterAdamW ENABLED ({optimizer._bf16_count} BF16 tensors with FP32 masters)", flush=True)
+            print(
+                f"[LastKV-Opt] Rank-Sharded FP32MasterAdamW ENABLED "
+                f"(world={world_size}, owned={optimizer._owned_count}/{len(optimizer._owner)} tensors, {optimizer._bf16_count} BF16 masters)",
+                flush=True,
+            )
     else:
         optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.01)
 
@@ -1000,7 +1159,7 @@ def main() -> None:
         last_tag = ""
 
         for micro in range(args.grad_accum):
-            x, tok_w, mod_tag = streamer.sample(
+            x, tok_w, ce_w_mask, mod_tag = streamer.sample(
                 device=device,
                 sink_tokens=args.sink_tokens,
                 chunk_size=args.chunk_size,
@@ -1022,6 +1181,11 @@ def main() -> None:
                     chunk_tokens=args.chunk_size,
                 )
                 del t_h
+                if x.size(1) >= 98304 and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            eff_ce_weight = float(args.agentic_ce_weight) if (ce_w_mask is not None and args.agentic_ce_weight > 0.0) else float(args.ce_weight)
+            eff_ce_mask = ce_w_mask if (ce_w_mask is not None and args.agentic_ce_weight > 0.0) else None
 
             train_mod.train()
             sync_ctx = train_mod.no_sync() if (world_size > 1 and micro < args.grad_accum - 1) else torch.enable_grad()
@@ -1048,9 +1212,10 @@ def main() -> None:
                     t_lp,
                     chunk_size=args.chunk_size,
                     deep_chunk_weight=args.deep_chunk_weight,
-                    ce_weight=args.ce_weight,
+                    ce_weight=eff_ce_weight,
                     ce_chunk_tokens=args.chunk_size,
                     token_weights=tok_w,
+                    ce_token_weights=eff_ce_mask,
                 )
                 total_loss = losses["loss"]
                 a_val = 0.0

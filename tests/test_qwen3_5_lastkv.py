@@ -162,9 +162,17 @@ def test_qwen3_5_anneal_attn_loss_and_fp32_master_adamw() -> None:
 
     # Anneal lam=0.0 touches adapter params cleanly (DDP find_unused_parameters=False safe)
     groups, counts, _, _ = _configure_param_groups(
-        student, stage="joint", lr=1e-4, mkmv_lr=5e-4, dyn_lr=2e-4, donor_write_lr=2e-4, gdn_lr=5e-5
+        student,
+        stage="joint",
+        lr=1e-4,
+        mkmv_lr=5e-4,
+        dyn_lr=2e-4,
+        donor_write_lr=2e-4,
+        gdn_lr=5e-5,
+        unfreeze_mlp=True,
+        mlp_lr=3e-5,
     )
-    assert counts["mkmv"] > 0 and counts["donor_write_bus"] > 0 and counts["gdn_attn"] > 0
+    assert counts["mkmv"] > 0 and counts["donor_write_bus"] > 0 and counts["gdn_attn"] > 0 and counts["mlp"] > 0
     opt = FP32MasterAdamW(groups)
 
     student.train()
@@ -182,3 +190,31 @@ def test_qwen3_5_anneal_attn_loss_and_fp32_master_adamw() -> None:
     loss.backward()
     opt.step()
     assert student.adapters["7"].mv.isfinite().all()
+
+
+def test_qwen3_5_chunked_kl_with_agentic_ce_weights() -> None:
+    from lastkv.models.qwen3_5.train_qwen3_5_lastkv import _chunked_deep_topk_kl_and_ce
+
+    torch.manual_seed(11)
+    B, S, D, V, K = 1, 32, 32, 64, 16
+    s_h = torch.randn(B, S, D, requires_grad=True)
+    t_h = torch.randn(B, S, D)
+    lm_w = torch.randn(V, D)
+    ids = torch.randint(0, V, (B, S))
+    with torch.no_grad():
+        t_lp = torch.log_softmax(torch.nn.functional.linear(t_h, lm_w).float(), dim=-1)
+        t_top_lp, t_top_idx = torch.topk(t_lp, k=K, dim=-1)
+    ce_mask = torch.zeros(B, S, dtype=torch.float32)
+    ce_mask[:, 20:] = 1.0
+
+    out0 = _chunked_deep_topk_kl_and_ce(
+        s_h, lm_w, ids, t_top_idx, t_top_lp, chunk_size=8, ce_weight=0.0, ce_token_weights=None
+    )
+    assert out0["ce_loss"].item() == 0.0
+    out1 = _chunked_deep_topk_kl_and_ce(
+        s_h, lm_w, ids, t_top_idx, t_top_lp, chunk_size=8, ce_weight=0.35, ce_token_weights=ce_mask
+    )
+    assert torch.isfinite(out1["loss"]) and out1["ce_loss"].item() > 0.0
+    assert torch.allclose(out0["kl_loss"], out1["kl_loss"], atol=1e-5)
+    out1["loss"].backward()
+    assert s_h.grad is not None and torch.isfinite(s_h.grad).all()

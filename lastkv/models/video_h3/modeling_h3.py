@@ -305,6 +305,68 @@ class StaticKVBuffer:
         self.length = end
 
 
+@dataclass
+class StaticAKVHistoryBuffer:
+    """Pre-allocated static shared-history buffer for zero-copy ``is_akv=True`` rollout.
+
+    Provides the same ``.k``, ``.v``, ``.cos``, ``.sin``, and ``.bhsd`` interface as
+    :class:`AKVHistory` while appending new chunks in-place into pre-allocated storage.
+    This removes the ``2x`` transient memory spike of ``torch.cat`` inside
+    :meth:`LastKVH3Model.extend_cache` during long sequential rollouts.
+    """
+
+    k_buf: torch.Tensor
+    v_buf: torch.Tensor
+    cos_buf: torch.Tensor | None = None
+    sin_buf: torch.Tensor | None = None
+    length: int = 0
+    bhsd: bool = True
+
+    @property
+    def max_seq_len(self) -> int:
+        return int(self.k_buf.shape[2] if self.bhsd else self.k_buf.shape[1])
+
+    @property
+    def k(self) -> torch.Tensor:
+        return self.k_buf[:, :, : self.length, :] if self.bhsd else self.k_buf[:, : self.length, :, :]
+
+    @property
+    def v(self) -> torch.Tensor:
+        return self.v_buf[:, :, : self.length, :] if self.bhsd else self.v_buf[:, : self.length, :, :]
+
+    @property
+    def cos(self) -> torch.Tensor | None:
+        return None if self.cos_buf is None else self.cos_buf[: self.length]
+
+    @property
+    def sin(self) -> torch.Tensor | None:
+        return None if self.sin_buf is None else self.sin_buf[: self.length]
+
+    def append(self, kh: AKVHistory) -> None:
+        nk = kh.k
+        nv = kh.v
+        if bool(kh.bhsd) != bool(self.bhsd):
+            nk = nk.transpose(1, 2)
+            nv = nv.transpose(1, 2)
+        n = int(nk.shape[2] if self.bhsd else nk.shape[1])
+        end = self.length + n
+        if end > self.max_seq_len:
+            raise ValueError(
+                f"StaticAKVHistoryBuffer overflow: length {self.length} + {n} > max_seq_len {self.max_seq_len}"
+            )
+        if self.bhsd:
+            self.k_buf[:, :, self.length : end, :].copy_(nk)
+            self.v_buf[:, :, self.length : end, :].copy_(nv)
+        else:
+            self.k_buf[:, self.length : end, :, :].copy_(nk)
+            self.v_buf[:, self.length : end, :, :].copy_(nv)
+        if self.cos_buf is not None and kh.cos is not None:
+            self.cos_buf[self.length : end].copy_(kh.cos)
+        if self.sin_buf is not None and kh.sin is not None:
+            self.sin_buf[self.length : end].copy_(kh.sin)
+        self.length = end
+
+
 class LastKVH3Attention(nn.Module):
     def __init__(
         self,
@@ -617,10 +679,10 @@ class LastKVH3Attention(nn.Module):
                 return_k_dir=need_dir,
             )
             v_t = v.transpose(1, 2).contiguous()
-            if history is None:
+            s_hist = 0 if history is None else int(history.k.shape[2])
+            if s_hist == 0:
                 out = F.scaled_dot_product_attention(q_t, k_t, v_t).transpose(1, 2)
             else:
-                s_hist = int(history.k.shape[2])
                 if prev_kv is not None:
                     n_prev = int(prev_kv[0].shape[2])
                     s_old = s_hist - n_prev
@@ -676,7 +738,12 @@ class LastKVH3Attention(nn.Module):
             if k_dir is not None:
                 k_dir = seq_to_heads_a2a(k_dir, cp_group, cp_size=cp_size)[:, :real_rows]
 
-        if history is None:
+        s_hist_any = (
+            0
+            if history is None
+            else int(history.k.shape[2] if getattr(history, "bhsd", False) else history.k.shape[1])
+        )
+        if s_hist_any == 0:
             out = F.scaled_dot_product_attention(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
             ).transpose(1, 2)
@@ -1183,6 +1250,61 @@ class LastKVH3Model(nn.Module):
             for _ in range(self.num_layers)
         ]
 
+    def allocate_akv_static_cache(
+        self,
+        batch_size: int,
+        max_seq_len: int,
+        *,
+        bhsd: bool | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> list[Any]:
+        """Pre-allocate a zero-copy :class:`StaticAKVHistoryBuffer` cache for ``is_akv=True`` rollout.
+
+        Pass the returned cache to :meth:`forward_cached` and :meth:`extend_cache` to append
+        each newly committed chunk in-place without ``torch.cat`` reallocation.
+        """
+        if not self.is_akv:
+            raise ValueError("allocate_akv_static_cache requires is_akv=True; use allocate_hf_cache for Full-KV.")
+        attn0 = self.transformer_blocks[0].attn
+        dev = attn0.to_q.weight.device if device is None else torch.device(device)
+        dt = attn0.to_q.weight.dtype if dtype is None else dtype
+        heads = attn0.heads
+        head_dim = attn0.head_dim
+        use_bhsd = self._can_use_akv_fast if bhsd is None else bool(bhsd)
+        shape = (
+            (batch_size, heads, int(max_seq_len), head_dim)
+            if use_bhsd
+            else (batch_size, int(max_seq_len), heads, head_dim)
+        )
+        rot_dim = 6 * int(self.config["rope_freq_dim"])
+        need_rope = self.history_align != "none"
+        hist_buf = StaticAKVHistoryBuffer(
+            k_buf=torch.empty(shape, device=dev, dtype=dt),
+            v_buf=torch.empty(shape, device=dev, dtype=dt),
+            cos_buf=torch.empty((int(max_seq_len), rot_dim), device=dev, dtype=torch.float32) if need_rope else None,
+            sin_buf=torch.empty((int(max_seq_len), rot_dim), device=dev, dtype=torch.float32) if need_rope else None,
+            length=0,
+            bhsd=use_bhsd,
+        )
+        own_bufs: OwnHist | None = None
+        if self.own_layers:
+            own_shape = (batch_size, int(max_seq_len), heads, head_dim)
+            own_bufs = OwnHist(
+                {
+                    idx: StaticAKVHistoryBuffer(
+                        k_buf=torch.empty(own_shape, device=dev, dtype=dt),
+                        v_buf=torch.empty(own_shape, device=dev, dtype=dt),
+                        cos_buf=None,
+                        sin_buf=None,
+                        length=0,
+                        bhsd=False,
+                    )
+                    for idx in self.own_layers
+                }
+            )
+        return self._pack_akv_cache(hist_buf, None, None, own_bufs)
+
     @classmethod
     def build_fast_on_device(
         cls,
@@ -1546,6 +1668,7 @@ class LastKVH3Model(nn.Module):
         for rpos, layer_idx in enumerate(self.readers):
             attn = self.transformer_blocks[layer_idx].attn
             own_k, own_v = own_prev[rpos]
+            own_prev[rpos] = None  # type: ignore[call-overload]
             gain = attn.norm_k.weight.float()
             hk = _apply_rotary_emb(sk_fp32 * gain, cos_k, sin_k).float()
             scale = attn.hist_v_log_scale.float().exp().view(1, 1, -1, 1)
@@ -1554,6 +1677,8 @@ class LastKVH3Model(nn.Module):
             k_p = (alpha * hk + (1.0 - alpha) * own_k.float()).to(q_dtype).transpose(1, 2).contiguous()
             v_p = (alpha * hv + (1.0 - alpha) * own_v.float()).to(q_dtype).transpose(1, 2).contiguous()
             blended.append((k_p, v_p))
+            del own_k, own_v, hk, hv
+        del sk_fp32, sv_fp32
         return blended
 
     @torch.no_grad()
@@ -2189,6 +2314,8 @@ class LastKVH3Model(nn.Module):
                 b1 = min(b0 + bt_io, batch_size)
                 h_vid = self.norm_out(hidden[b0:b1].index_select(1, video_indices), temb, vid_t_idx)
                 video_output[b0:b1].copy_(self.proj_out(h_vid.to(pout_dt)))
+                del h_vid
+            del hidden
             if not need_keep:
                 return video_output
             sk, sv = src_kv
@@ -2457,8 +2584,30 @@ class LastKVH3Model(nn.Module):
                 cache[i] = (torch.cat([ck, nk], dim=1), torch.cat([cv, nv], dim=1))
                 del ck, cv
             return cache
+        if cache is None:
+            return kept
         ch, _c_prev, c_sink, c_own = self._unpack_akv_cache(cache)
-        kh, k_prev, _k_sink, k_own = self._unpack_akv_cache(kept)
+        kh, k_prev, k_sink, k_own = self._unpack_akv_cache(kept)
+        if self.local_sink and c_sink is None:
+            c_sink = k_sink
+        if isinstance(ch, StaticAKVHistoryBuffer):
+            ch.append(kh)
+            new_own: OwnHist | None = None
+            if self.own_layers and c_own is not None and k_own is not None:
+                new_own = OwnHist()
+                for idx in self.own_layers:
+                    if isinstance(c_own[idx], StaticAKVHistoryBuffer):
+                        c_own[idx].append(k_own[idx])
+                        new_own[idx] = c_own[idx]
+                    else:
+                        new_own[idx] = AKVHistory(
+                            torch.cat([c_own[idx].k, k_own[idx].k], dim=1),
+                            torch.cat([c_own[idx].v, k_own[idx].v], dim=1),
+                            None,
+                            None,
+                            bhsd=False,
+                        )
+            return self._pack_akv_cache(ch, k_prev, c_sink, new_own)
         cat_dim = 2 if ch.bhsd else 1
         new_hist = AKVHistory(
             torch.cat([ch.k, kh.k], dim=cat_dim),
@@ -2467,7 +2616,7 @@ class LastKVH3Model(nn.Module):
             None if (ch.sin is None or kh.sin is None) else torch.cat([ch.sin, kh.sin], dim=0),
             bhsd=ch.bhsd,
         )
-        new_own: OwnHist | None = None
+        new_own = None
         if self.own_layers and c_own is not None and k_own is not None:
             new_own = OwnHist(
                 {

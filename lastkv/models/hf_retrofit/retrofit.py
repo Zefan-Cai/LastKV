@@ -489,8 +489,44 @@ class LastKVRetrofittedCausalLM(nn.Module):
                                     attn_out, _ = sdpa_with_lse(q, k_loc, v_loc, attn_mask=own_mask, is_causal=False)
                             else:
                                 attn_out, _ = sdpa_with_lse(q, k_loc, v_loc, attn_mask=own_mask, is_causal=False)
+                        elif mode == "sliding_1c_blend_1c":
+                            # 1C unblended own (t-1) + 1C blended (t-2 via ChunkBlendGate) + far donor (0..t-3)
+                            gate = self.blend_gates[str(l_idx)]
+                            d_past = d_chunks[:n_completed_prev_chunks]
+                            k_t1_own, v_t1_own = prev_own[-1]
+                            if len(prev_own) >= 2 and len(d_past) >= 2:
+                                k_t2_own, v_t2_own = prev_own[-2]
+                                k_t2_don, v_t2_don = d_past[-2]
+                                k_t2_blend, v_t2_blend = gate.blend(
+                                    k_t2_don, v_t2_don, k_t2_own, v_t2_own, head_dim_axis=1
+                                )
+                                k_loc = torch.cat([k_t2_blend, k_t1_own, k_curr], dim=2)
+                                v_loc = torch.cat([v_t2_blend, v_t1_own, v_curr], dim=2)
+                            else:
+                                k_loc = torch.cat([k_t1_own, k_curr], dim=2)
+                                v_loc = torch.cat([v_t1_own, v_curr], dim=2)
+                            s_prev = k_loc.shape[2] - q_len
+                            q_pos = torch.arange(q_len, device=q.device).unsqueeze(1) + s_prev
+                            k_pos = torch.arange(s_prev + q_len, device=q.device).unsqueeze(0)
+                            own_mask = k_pos <= q_pos
+                            if len(d_past) > 2:
+                                k_far = torch.cat([x[0] for x in d_past[:-2]], dim=2)
+                                v_far = torch.cat([x[1] for x in d_past[:-2]], dim=2)
+                                attn_out = _dual_zone_causal_attn(
+                                    q,
+                                    k_loc,
+                                    v_loc,
+                                    k_far,
+                                    v_far,
+                                    adapter=adapter,
+                                    own_mask=own_mask,
+                                    donor_mask=None,
+                                    is_causal_own=False,
+                                )
+                            else:
+                                attn_out, _ = sdpa_with_lse(q, k_loc, v_loc, attn_mask=own_mask, is_causal=False)
                         else:
-                            # "blend" or "sliding_1c_blend_1c": blend t-1 with donor using ChunkBlendGate
+                            # "blend": blend t-1 with donor using ChunkBlendGate + far donor (0..t-2)
                             gate = self.blend_gates[str(l_idx)]
                             d_past = d_chunks[:n_completed_prev_chunks]
                             k_p_own, v_p_own = prev_own[-1]

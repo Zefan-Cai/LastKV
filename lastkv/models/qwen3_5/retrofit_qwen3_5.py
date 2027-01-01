@@ -547,10 +547,22 @@ class LastKVQwen3_5Model(nn.Module):
         return_state: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         B, S, _ = norm_h.shape
-        mixed_qkv = gdn.in_proj_qkv(norm_h).transpose(1, 2)  # [B, C_conv, S]
-        z = gdn.in_proj_z(norm_h).reshape(B, S, -1, gdn.head_v_dim)
-        b = gdn.in_proj_b(norm_h)
-        a = gdn.in_proj_a(norm_h)
+        if S > 32768 and conv_state is None and not return_state:
+            # Tile linear projections & short-conv input slices in 32K chunks for 131K/256K VRAM bounds.
+            proj_tile = 32768
+            qkv_parts = [gdn.in_proj_qkv(norm_h[:, s : s + proj_tile, :]) for s in range(0, S, proj_tile)]
+            mixed_qkv = torch.cat(qkv_parts, dim=1).transpose(1, 2)
+            del qkv_parts
+            z_parts = [gdn.in_proj_z(norm_h[:, s : s + proj_tile, :]).reshape(B, -1, gdn.num_v_heads, gdn.head_v_dim) for s in range(0, S, proj_tile)]
+            z = torch.cat(z_parts, dim=1)
+            del z_parts
+            b = torch.cat([gdn.in_proj_b(norm_h[:, s : s + proj_tile, :]) for s in range(0, S, proj_tile)], dim=1)
+            a = torch.cat([gdn.in_proj_a(norm_h[:, s : s + proj_tile, :]) for s in range(0, S, proj_tile)], dim=1)
+        else:
+            mixed_qkv = gdn.in_proj_qkv(norm_h).transpose(1, 2)  # [B, C_conv, S]
+            z = gdn.in_proj_z(norm_h).reshape(B, S, -1, gdn.head_v_dim)
+            b = gdn.in_proj_b(norm_h)
+            a = gdn.in_proj_a(norm_h)
 
         k_w = gdn.conv1d.kernel_size[0]
         halo = k_w - 1
@@ -649,9 +661,20 @@ class LastKVQwen3_5Model(nn.Module):
                     q, k, v, g=g, beta=beta, initial_state=rec_state, output_final_state=return_state
                 )
 
-        core_out = gdn.norm(core_out.reshape(-1, gdn.head_v_dim), z.reshape(-1, gdn.head_v_dim))
-        core_out = core_out.reshape(B, S, -1)
-        out = gdn.out_proj(core_out)
+        if S > 32768:
+            out_parts: List[torch.Tensor] = []
+            for s in range(0, S, 32768):
+                e = min(s + 32768, S)
+                co_s = gdn.norm(
+                    core_out[:, s:e].reshape(-1, gdn.head_v_dim),
+                    z[:, s:e].reshape(-1, gdn.head_v_dim),
+                ).reshape(B, e - s, -1)
+                out_parts.append(gdn.out_proj(co_s))
+            out = torch.cat(out_parts, dim=1)
+        else:
+            core_out = gdn.norm(core_out.reshape(-1, gdn.head_v_dim), z.reshape(-1, gdn.head_v_dim))
+            core_out = core_out.reshape(B, S, -1)
+            out = gdn.out_proj(core_out)
         return out, new_conv_state, (new_rec if return_state else None)
 
     def _project_full_attn(
@@ -662,11 +685,27 @@ class LastKVQwen3_5Model(nn.Module):
         sin: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = norm_h.shape
-        q_raw, gate = torch.chunk(attn.q_proj(norm_h).view(B, S, -1, self.head_dim * 2), 2, dim=-1)
-        gate = gate.reshape(B, S, -1)
-        q = attn.q_norm(q_raw.view(B, S, self.num_q_heads, self.head_dim)).transpose(1, 2)
-        k = attn.k_norm(attn.k_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim)).transpose(1, 2)
-        v = attn.v_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if S > 16384:
+            q_parts, g_parts, k_parts, v_parts = [], [], [], []
+            for s in range(0, S, 16384):
+                e = min(s + 16384, S)
+                nh = norm_h[:, s:e, :]
+                qr, gt = torch.chunk(attn.q_proj(nh).view(B, e - s, -1, self.head_dim * 2), 2, dim=-1)
+                q_parts.append(attn.q_norm(qr.view(B, e - s, self.num_q_heads, self.head_dim)).transpose(1, 2))
+                g_parts.append(gt.reshape(B, e - s, -1))
+                k_parts.append(attn.k_norm(attn.k_proj(nh).view(B, e - s, self.num_kv_heads, self.head_dim)).transpose(1, 2))
+                v_parts.append(attn.v_proj(nh).view(B, e - s, self.num_kv_heads, self.head_dim).transpose(1, 2))
+            q = torch.cat(q_parts, dim=2)
+            gate = torch.cat(g_parts, dim=1)
+            k = torch.cat(k_parts, dim=2)
+            v = torch.cat(v_parts, dim=2)
+            del q_parts, g_parts, k_parts, v_parts
+        else:
+            q_raw, gate = torch.chunk(attn.q_proj(norm_h).view(B, S, -1, self.head_dim * 2), 2, dim=-1)
+            gate = gate.reshape(B, S, -1)
+            q = attn.q_norm(q_raw.view(B, S, self.num_q_heads, self.head_dim)).transpose(1, 2)
+            k = attn.k_norm(attn.k_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+            v = attn.v_proj(norm_h).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q, k = _apply_partial_rope_bhsd(q, k, cos, sin)
         return q, k, v, gate
 
@@ -686,6 +725,22 @@ class LastKVQwen3_5Model(nn.Module):
         gate: torch.Tensor,
     ) -> torch.Tensor:
         B, Hq, S, D = attn_out_bhsd.shape
+        if S > 16384:
+            h_parts: List[torch.Tensor] = []
+            for s in range(0, S, 16384):
+                e = min(s + 16384, S)
+                o_t = (
+                    attn_out_bhsd[:, :, s:e, :]
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view(B, e - s, Hq * D)
+                    .to(hidden.dtype)
+                )
+                o_t = o_t * torch.sigmoid(gate[:, s:e, :])
+                ht = hidden[:, s:e, :] + layer.self_attn.o_proj(o_t)
+                ht = ht + self._apply_mlp(layer.mlp, layer.post_attention_layernorm(ht))
+                h_parts.append(ht)
+            return torch.cat(h_parts, dim=1)
         o_in = attn_out_bhsd.transpose(1, 2).contiguous().view(B, S, Hq * D).to(hidden.dtype)
         o_in = o_in * torch.sigmoid(gate)
         h = hidden + layer.self_attn.o_proj(o_in)

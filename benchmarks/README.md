@@ -47,6 +47,8 @@ Measured across all 8 H100 GPUs executing simultaneously behind `dist.barrier()`
 
 Raw JSONs: [`video_h3_extreme_tp1.json`](results/video_h3_extreme_tp1.json) · [`tp2`](results/video_h3_extreme_tp2.json) · [`tp4`](results/video_h3_extreme_tp4.json) · [`tp8`](results/video_h3_extreme_tp8.json)
 
+> **Methodology Note (Resident KV Horizon & Zero-Copy Sequential Growth):** `bench_extreme_h100.py` probes the **resident KV-cache capacity cliff and steady-state DiT denoising step latency** at chunk `k` (`k` history chunks + 1 active latent chunk; DiT latent step only, excluding VAE RGB decode). Both `Full-KV Turbo` (`hf_turbo`) and `LastKV Turbo` (`akv_turbo`) are evaluated identically at each `k` with pre-populated resident caches. For **chunk-by-chunk sequential rollout** all the way to the resident cliff without `torch.cat` memory doubling (`2x` transient peak), pre-allocate the cache once with `model.allocate_akv_static_cache(batch_size, max_seq_len)` (`StaticAKVHistoryBuffer`) — `model.extend_cache(...)` then appends each chunk in-place with `0 B` transient growth overhead (matching `allocate_hf_cache()` for `StaticKVBuffer`).
+
 | Deployment | **`Full-KV Turbo` (`hf_turbo`)** Max Horizon | **`LastKV Turbo` (`akv_turbo`)** Max Horizon | **Horizon Gain** |
 |---|---:|---:|---:|
 | **`1× H100 (TP=1)`** | `4.25 s` (`k=5`, `102f`, `75.57 GiB`, OOM@`k=6`) | **`163.6 s` (`2.73 min`, `k=230`, `3,927f`, `77.27 GiB`, OOM@`k=235`)** | **`38.5×`** (**1 GPU beats `8×H100` Full-KV `145.9s`!**) |

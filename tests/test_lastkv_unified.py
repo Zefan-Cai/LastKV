@@ -466,9 +466,10 @@ def test_llm_base_inference_and_training_autograd(mode: str) -> None:
 def test_vllm_patch_cli_apply_and_revert(tmp_path: Path) -> None:
     """Verify idempotent apply, status checksums, and byte-for-byte revert on a mock vLLM V1 tree."""
     overlay_files = list_overlay_files()
-    assert len(overlay_files) == 9
+    n_total = len(overlay_files)
+    assert n_total >= 9
 
-    # Seed mock vLLM package with 6 pre-existing baseline files (leaving 3 newly added files absent)
+    # Seed mock vLLM package with 6 pre-existing baseline files (leaving newly added overlay files absent)
     preexisting = [
         "model_executor/warmup/qwen4_exp_qsa_warmup.py",
         "models/qwen4_exp/nvidia/model.py",
@@ -477,6 +478,7 @@ def test_vllm_patch_cli_apply_and_revert(tmp_path: Path) -> None:
         "v1/core/sched/scheduler.py",
         "v1/worker/gpu/model_runner.py",
     ]
+    n_created = n_total - len(preexisting)
     mock_vllm = tmp_path / "vllm"
     orig_hashes: dict[str, str] = {}
     for rel in preexisting:
@@ -492,9 +494,9 @@ def test_vllm_patch_cli_apply_and_revert(tmp_path: Path) -> None:
 
     # Apply patch (and verify second apply is idempotent and preserves original backups!)
     res1 = apply_vllm_patch(mock_vllm)
-    assert res1["num_files"] == 9
-    assert len(res1["patched_files"]) == 6
-    assert len(res1["created_files"]) == 3
+    assert res1["num_files"] == n_total
+    assert len(res1["patched_files"]) == len(preexisting)
+    assert len(res1["created_files"]) == n_created
 
     res2 = apply_vllm_patch(mock_vllm)
     assert res2["patched_files"] == res1["patched_files"]
@@ -502,7 +504,7 @@ def test_vllm_patch_cli_apply_and_revert(tmp_path: Path) -> None:
 
     st_after = vllm_patch_status(mock_vllm)
     assert st_after["installed"] is True
-    assert st_after["matching_files"] == 9
+    assert st_after["matching_files"] == n_total
     assert not st_after["mismatched_files"]
     assert not st_after["missing_files"]
 
@@ -512,8 +514,8 @@ def test_vllm_patch_cli_apply_and_revert(tmp_path: Path) -> None:
     # Revert patch and confirm byte-for-byte restoration + zero leftover files
     rev = revert_vllm_patch(mock_vllm)
     assert rev["reverted"] is True
-    assert len(rev["restored_files"]) == 6
-    assert len(rev["removed_files"]) == 3
+    assert len(rev["restored_files"]) == len(preexisting)
+    assert len(rev["removed_files"]) == n_created
 
     remaining = sorted(p.relative_to(mock_vllm).as_posix() for p in mock_vllm.rglob("*") if p.is_file())
     assert remaining == sorted(preexisting)
@@ -749,13 +751,40 @@ def _tiny_retrofit(num_layers: int, **retrofit_kwargs):
 @torch.no_grad()
 @pytest.mark.parametrize("donor", [2, 3])
 @pytest.mark.parametrize("prompt_len", [5, 8, 20, 48])
-def test_hf_retrofit_sliding_1c_generation_matches_forward(donor: int, prompt_len: int) -> None:
-    """Cached greedy decode must pick the same tokens as the full forward pass."""
-    model = _tiny_retrofit(4, donor_layers=(donor,), prev_chunk_mode="sliding_1c")
+@pytest.mark.parametrize("sink_tokens", [0, 4])
+def test_hf_retrofit_sliding_1c_generation_matches_forward(donor: int, prompt_len: int, sink_tokens: int) -> None:
+    """Cached greedy decode must pick the same tokens as the full forward pass (with or without sink_tokens)."""
+    model = _tiny_retrofit(4, donor_layers=(donor,), prev_chunk_mode="sliding_1c", sink_tokens=sink_tokens)
     seq, _ = model.prefill_and_generate(torch.randint(0, 128, (2, prompt_len)), max_new_tokens=24)
     logits = model(seq)["logits"][:, prompt_len - 1 : -1]
     chosen = logits.gather(-1, seq[:, prompt_len:, None]).squeeze(-1)
     torch.testing.assert_close(chosen, logits.amax(-1), atol=1e-5, rtol=0)
+
+
+@torch.no_grad()
+def test_hf_retrofit_sliding_1c_blend_1c_keeps_t1_pure_own_and_blends_t2() -> None:
+    """sliding_1c_blend_1c must keep chunk t-1 pure own while blending chunk t-2 via ChunkBlendGate."""
+    x = torch.randint(0, 128, (1, 32))  # 4 chunks of C=8
+    m_blend = _tiny_retrofit(2, donor_layers=(0,), prev_chunk_mode="blend", execution_mode="chunk_major")
+    m_s1b1 = _tiny_retrofit(2, donor_layers=(0,), prev_chunk_mode="sliding_1c_blend_1c", execution_mode="chunk_major")
+    # Set alpha_k/v strongly toward donor (sigmoid(+8) ~ 0.9997) so own vs blended is sharply distinct
+    for m in (m_blend, m_s1b1):
+        m.blend_gates["1"].alpha_k_logit.fill_(8.0)
+        m.blend_gates["1"].alpha_v_logit.fill_(8.0)
+
+    out_full = m_s1b1(x, force_full_kv=True)["logits"]
+    out_blend = m_blend(x)["logits"]
+    out_s1b1 = m_s1b1(x)["logits"]
+
+    # Chunk 1 (tokens 8..15): t-1 is chunk 0 -> pure own under sliding_1c_blend_1c (exact Full-KV match!),
+    # whereas "blend" already blends chunk 0 with donor.
+    torch.testing.assert_close(out_s1b1[:, 8:16], out_full[:, 8:16], atol=1e-5, rtol=0)
+    assert (out_blend[:, 8:16] - out_full[:, 8:16]).abs().max().item() > 1e-3
+
+    # Chunk 2 (tokens 16..23): sliding_1c_blend_1c blends t-2 (chunk 0) with donor, so it differs from Full-KV
+    # AND differs from "blend" (which keeps t-1 blended too).
+    assert (out_s1b1[:, 16:24] - out_full[:, 16:24]).abs().max().item() > 1e-3
+    assert (out_s1b1[:, 16:24] - out_blend[:, 16:24]).abs().max().item() > 1e-3
 
 
 @torch.no_grad()

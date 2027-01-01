@@ -1,0 +1,2457 @@
+{
+  "schema_version": "lastkv-qwen4-preview-boundary-v1",
+  "model_name": "ZefanCai/LastKV-Qwen4-Preview",
+  "engine": "vLLM V1 (sliding_1c, C=2048, sink=1024, donor=L27, TP=1, BF16, greedy temperature=0)",
+  "prompt_spec": {
+    "total_len": 16384,
+    "sha256_json_ids": "ece3888c15484e39640561ce9f5810c8df2706045a45f0bf0aa892509d21920b",
+    "aligned_len": 6144,
+    "unaligned_len": 5317,
+    "first_64_ids": [
+      58,
+      9333,
+      220,
+      15,
+      15,
+      15,
+      15,
+      735,
+      25659,
+      14,
+      647,
+      34766,
+      60,
+      8338,
+      5020,
+      220,
+      15,
+      25,
+      279,
+      3128,
+      36684,
+      49577,
+      12076,
+      36367,
+      1857,
+      220,
+      17,
+      15,
+      19,
+      22,
+      17,
+      24,
+      1172,
+      23271,
+      27462,
+      53454,
+      506,
+      7803,
+      220,
+      15,
+      15,
+      13,
+      42095,
+      22188,
+      10457,
+      31456,
+      220,
+      18,
+      22,
+      22,
+      16,
+      440,
+      6942,
+      32524,
+      3808,
+      23173,
+      21254,
+      10708,
+      13,
+      198,
+      58,
+      9333,
+      220,
+      15
+    ],
+    "ids_around_3072": [
+      12076,
+      36367,
+      1857,
+      220,
+      21,
+      15,
+      15,
+      21,
+      22,
+      24,
+      1172,
+      23271
+    ],
+    "ids_around_5120": [
+      24,
+      440,
+      6942,
+      32524,
+      3808,
+      23173,
+      21254,
+      10708
+    ],
+    "ids_around_5317": [
+      15,
+      23,
+      22,
+      735,
+      67299,
+      59452,
+      14,
+      19749
+    ],
+    "ids_around_6144": [
+      506,
+      7803,
+      220,
+      17,
+      21,
+      13,
+      42095,
+      22188
+    ],
+    "reproduce_fn": "scripts/dump_qwen4_preview_boundary_trace.py::build_deterministic_prompt_ids"
+  },
+  "routing_spec_C2048": {
+    "mode": "sliding_1c",
+    "consumer_layer_example": 3,
+    "donor_layer": 27,
+    "chunk_size": 2048,
+    "sink_tokens": 1024,
+    "first_donor_query_pos": 3072,
+    "rule": "For causal key t <= q: own consumer KV if (t < sink_tokens) or (t >= q - chunk_size + 1); shared donor KV (via consumer adapter) if (sink_tokens <= t <= q - chunk_size). Strictly shift-invariant: no chunk-boundary reset at multiples of chunk_size.",
+    "around_first_donor_onset": {
+      "q=3070": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": null,
+        "own_window_interval": [
+          1023,
+          3070
+        ],
+        "own_sink_interval": [
+          0,
+          1022
+        ]
+      },
+      "q=3071": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": null,
+        "own_window_interval": [
+          1024,
+          3071
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=3072": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1024
+        ],
+        "own_window_interval": [
+          1025,
+          3072
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=3073": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1025
+        ],
+        "own_window_interval": [
+          1026,
+          3073
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=3074": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          27,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1026
+        ],
+        "own_window_interval": [
+          1027,
+          3074
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=3075": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          27,
+          27,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1027
+        ],
+        "own_window_interval": [
+          1028,
+          3075
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      }
+    },
+    "around_second_chunk_boundary": {
+      "q=5118": {
+        "t_range": [
+          3070,
+          3075
+        ],
+        "source_layers": [
+          27,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          3070
+        ],
+        "own_window_interval": [
+          3071,
+          5118
+        ]
+      },
+      "q=5119": {
+        "t_range": [
+          3070,
+          3075
+        ],
+        "source_layers": [
+          27,
+          27,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          3071
+        ],
+        "own_window_interval": [
+          3072,
+          5119
+        ]
+      },
+      "q=5120": {
+        "t_range": [
+          3070,
+          3075
+        ],
+        "source_layers": [
+          27,
+          27,
+          27,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          3072
+        ],
+        "own_window_interval": [
+          3073,
+          5120
+        ]
+      },
+      "q=5121": {
+        "t_range": [
+          3070,
+          3075
+        ],
+        "source_layers": [
+          27,
+          27,
+          27,
+          27,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          3073
+        ],
+        "own_window_interval": [
+          3074,
+          5121
+        ]
+      }
+    }
+  },
+  "routing_spec_C1536_comparison": {
+    "mode": "sliding_1c",
+    "consumer_layer_example": 3,
+    "donor_layer": 27,
+    "chunk_size": 1536,
+    "sink_tokens": 1024,
+    "first_donor_query_pos": 2560,
+    "rule": "For causal key t <= q: own consumer KV if (t < sink_tokens) or (t >= q - chunk_size + 1); shared donor KV (via consumer adapter) if (sink_tokens <= t <= q - chunk_size). Strictly shift-invariant: no chunk-boundary reset at multiples of chunk_size.",
+    "around_first_donor_onset": {
+      "q=2558": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": null,
+        "own_window_interval": [
+          1023,
+          2558
+        ],
+        "own_sink_interval": [
+          0,
+          1022
+        ]
+      },
+      "q=2559": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": null,
+        "own_window_interval": [
+          1024,
+          2559
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=2560": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1024
+        ],
+        "own_window_interval": [
+          1025,
+          2560
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=2561": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1025
+        ],
+        "own_window_interval": [
+          1026,
+          2561
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=2562": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          27,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1026
+        ],
+        "own_window_interval": [
+          1027,
+          2562
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      },
+      "q=2563": {
+        "t_range": [
+          1022,
+          1029
+        ],
+        "source_layers": [
+          3,
+          3,
+          27,
+          27,
+          27,
+          27,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          1027
+        ],
+        "own_window_interval": [
+          1028,
+          2563
+        ],
+        "own_sink_interval": [
+          0,
+          1023
+        ]
+      }
+    },
+    "around_second_chunk_boundary": {
+      "q=4094": {
+        "t_range": [
+          2558,
+          2563
+        ],
+        "source_layers": [
+          27,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          2558
+        ],
+        "own_window_interval": [
+          2559,
+          4094
+        ]
+      },
+      "q=4095": {
+        "t_range": [
+          2558,
+          2563
+        ],
+        "source_layers": [
+          27,
+          27,
+          3,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          2559
+        ],
+        "own_window_interval": [
+          2560,
+          4095
+        ]
+      },
+      "q=4096": {
+        "t_range": [
+          2558,
+          2563
+        ],
+        "source_layers": [
+          27,
+          27,
+          27,
+          3,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          2560
+        ],
+        "own_window_interval": [
+          2561,
+          4096
+        ]
+      },
+      "q=4097": {
+        "t_range": [
+          2558,
+          2563
+        ],
+        "source_layers": [
+          27,
+          27,
+          27,
+          27,
+          3,
+          3
+        ],
+        "donor_key_interval": [
+          1024,
+          2561
+        ],
+        "own_window_interval": [
+          2562,
+          4097
+        ]
+      }
+    }
+  },
+  "alphas_schema": {
+    "full_attention_layers": [],
+    "donor_layers": [
+      27
+    ],
+    "consumer_layers_sorted": [],
+    "row_index_to_consumer_layer": {},
+    "consumer_layer_to_row_index": {},
+    "config_lastkv_fields": {
+      "lastkv_alpha_k": {
+        "3": [
+          0.6504921913146973,
+          0.6789601445198059
+        ],
+        "7": [
+          0.6962359547615051,
+          0.7185810804367065
+        ],
+        "11": [
+          0.4687979817390442,
+          0.4534090459346771
+        ],
+        "15": [
+          0.7375661134719849,
+          0.7179745435714722
+        ],
+        "19": [
+          0.728110671043396,
+          0.7219396233558655
+        ],
+        "23": [
+          0.7169703245162964,
+          0.7066850662231445
+        ],
+        "31": [
+          0.566806972026825,
+          0.5787709355354309
+        ],
+        "35": [
+          0.4881097376346588,
+          0.48845773935317993
+        ],
+        "39": [
+          0.30050498247146606,
+          0.2778381109237671
+        ]
+      },
+      "lastkv_alpha_v": {
+        "3": [
+          0.5879284143447876,
+          0.658421516418457
+        ],
+        "7": [
+          0.6793875098228455,
+          0.6950322389602661
+        ],
+        "11": [
+          0.46049970388412476,
+          0.4712661802768707
+        ],
+        "15": [
+          0.7346925735473633,
+          0.7129731178283691
+        ],
+        "19": [
+          0.7318143248558044,
+          0.7204698920249939
+        ],
+        "23": [
+          0.6978000998497009,
+          0.6939403414726257
+        ],
+        "31": [
+          0.5957511067390442,
+          0.5584813952445984
+        ],
+        "35": [
+          0.5179483294487,
+          0.505129337310791
+        ],
+        "39": [
+          0.3142736852169037,
+          0.28863081336021423
+        ]
+      },
+      "lastkv_alphas_path": "lastkv_alphas.safetensors",
+      "lastkv_chunk_size": 2048,
+      "lastkv_consumer_to_donor": {
+        "3": 27,
+        "7": 27,
+        "11": 27,
+        "15": 27,
+        "19": 27,
+        "23": 27,
+        "31": 27,
+        "35": 27,
+        "39": 27
+      },
+      "lastkv_donor_layers": [
+        27
+      ],
+      "lastkv_dyn_rank": 128,
+      "lastkv_keep_own_indexer": true,
+      "lastkv_kv_policy": "custom",
+      "lastkv_prev_chunk_mode": "sliding_1c",
+      "lastkv_sink_tokens": 1024,
+      "lastkv_use_cross_head_dual_donor": true,
+      "lastkv_use_dyn_adapter": true,
+      "lastkv_use_kv_adapter": true,
+      "lastkv_use_prev_chunk_blend": false
+    },
+    "active_in_sliding_1c_1kv_L27": [
+      "blend_params.mk_nope_hi",
+      "blend_params.mk_rope_a_hi",
+      "blend_params.mk_rope_b_hi",
+      "blend_params.mv_hi",
+      "blend_params.dynq_w1",
+      "blend_params.dynq_w2",
+      "blend_params.dynq_w3",
+      "blend_params.dyno_w1",
+      "blend_params.dyno_w2",
+      "blend_params.dyno_wq"
+    ],
+    "reserved_dual_donor_lo_unused_in_1kv": [
+      "blend_params.mk_nope_lo",
+      "blend_params.mk_rope_a_lo",
+      "blend_params.mk_rope_b_lo",
+      "blend_params.mv_lo"
+    ],
+    "unused_legacy_blend_tensors_in_sliding_1c": [
+      "blend_params.alpha_idx_logits",
+      "blend_params.alpha_k_logits",
+      "blend_params.alpha_v_logits"
+    ],
+    "adapter_hi_lo_notes": "In LastKV-Qwen4-Preview (xhdual 1-KV, donor=L27, lastkv_lo_donor_layer_id=null), the *_hi tensors are the active cross-head FP32 projections for the single primary donor L27 across all 2 KV heads simultaneously: mk_nope_hi [9, 384, 384] maps 2*192=384 NoPE channels cross-head, mk_rope_{a,b}_hi [9, 2, 2, 32] maps 2x2 KV-head complex RoPE rotations over rotary_dim/2=32, and mv_hi [9, 512, 512] maps 2*256=512 value channels cross-head. The *_lo tensors are reserved for optional 2-donor configs (lastkv_lo_donor_layer_id != null) and are NOT loaded in 1-KV Preview inference. Likewise alpha_{idx,k,v}_logits are unused in sliding_1c.",
+    "tensors": {
+      "blend_params.alpha_idx_logits": {
+        "shape": [
+          9,
+          1
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.alpha_k_logits": {
+        "shape": [
+          9,
+          2
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.alpha_v_logits": {
+        "shape": [
+          9,
+          2
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dyno_w1": {
+        "shape": [
+          9,
+          16,
+          512,
+          128
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dyno_w2": {
+        "shape": [
+          9,
+          16,
+          128,
+          256
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dyno_wq": {
+        "shape": [
+          9,
+          16,
+          192,
+          128
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dynq_w1": {
+        "shape": [
+          9,
+          16,
+          192,
+          128
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dynq_w2": {
+        "shape": [
+          9,
+          16,
+          128,
+          384
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.dynq_w3": {
+        "shape": [
+          9,
+          16,
+          192,
+          128
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_nope_hi": {
+        "shape": [
+          9,
+          384,
+          384
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_nope_lo": {
+        "shape": [
+          9,
+          384,
+          384
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_rope_a_hi": {
+        "shape": [
+          9,
+          2,
+          2,
+          32
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_rope_a_lo": {
+        "shape": [
+          9,
+          2,
+          2,
+          32
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_rope_b_hi": {
+        "shape": [
+          9,
+          2,
+          2,
+          32
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mk_rope_b_lo": {
+        "shape": [
+          9,
+          2,
+          2,
+          32
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mv_hi": {
+        "shape": [
+          9,
+          512,
+          512
+        ],
+        "dtype": "F32"
+      },
+      "blend_params.mv_lo": {
+        "shape": [
+          9,
+          512,
+          512
+        ],
+        "dtype": "F32"
+      }
+    }
+  },
+  "lastkv_preview_1kv_bf16": {
+    "kv_cache_dtype": "auto",
+    "boundary_traces": {
+      "q=3070": {
+        "argmax_token_id": 220,
+        "top_token_ids": [
+          220,
+          318,
+          471,
+          819,
+          314,
+          25,
+          1137,
+          283,
+          535,
+          198
+        ],
+        "top_logprobs": [
+          -8.6e-05,
+          -12.250086,
+          -12.250086,
+          -12.625086,
+          -12.875086,
+          -13.250086,
+          -13.500086,
+          -13.812586,
+          -13.875086,
+          -14.000086
+        ],
+        "query_pos": 3070,
+        "target_pos": 3071,
+        "ground_truth_next_token_id": 220,
+        "ground_truth_logprob": -8.6e-05
+      },
+      "q=3071": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          15,
+          16,
+          17,
+          18,
+          20,
+          19,
+          22,
+          23,
+          24
+        ],
+        "top_logprobs": [
+          -0.003791,
+          -6.378791,
+          -6.753791,
+          -7.628791,
+          -8.753791,
+          -9.003791,
+          -9.941291,
+          -10.441291,
+          -10.566291,
+          -10.566291
+        ],
+        "query_pos": 3071,
+        "target_pos": 3072,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.003791
+      },
+      "q=3072": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          17,
+          18,
+          22,
+          19,
+          21,
+          23,
+          20,
+          24
+        ],
+        "top_logprobs": [
+          -0.00013,
+          -10.062631,
+          -10.687631,
+          -11.375131,
+          -11.437631,
+          -11.562631,
+          -11.875131,
+          -12.000131,
+          -12.187631,
+          -12.375131
+        ],
+        "query_pos": 3072,
+        "target_pos": 3073,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -0.00013
+      },
+      "q=3073": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          23,
+          21,
+          17,
+          19,
+          18,
+          22,
+          24,
+          20
+        ],
+        "top_logprobs": [
+          -0.000159,
+          -10.000159,
+          -10.250159,
+          -10.875159,
+          -11.062659,
+          -11.437659,
+          -11.812659,
+          -12.062659,
+          -12.625159,
+          -13.000159
+        ],
+        "query_pos": 3073,
+        "target_pos": 3074,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -0.000159
+      },
+      "q=3074": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          23,
+          15,
+          20,
+          16,
+          24,
+          18,
+          19,
+          17
+        ],
+        "top_logprobs": [
+          -5.9e-05,
+          -10.437559,
+          -12.000059,
+          -12.125059,
+          -12.437559,
+          -12.875059,
+          -12.875059,
+          -13.312559,
+          -13.437559,
+          -13.687559
+        ],
+        "query_pos": 3074,
+        "target_pos": 3075,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -5.9e-05
+      },
+      "q=3075": {
+        "argmax_token_id": 22,
+        "top_token_ids": [
+          22,
+          23,
+          24,
+          21,
+          20,
+          19,
+          17,
+          16,
+          18,
+          15
+        ],
+        "top_logprobs": [
+          -6.9e-05,
+          -9.812569,
+          -12.187569,
+          -12.250069,
+          -13.187569,
+          -14.812569,
+          -15.187569,
+          -15.312569,
+          -15.375069,
+          -15.625069
+        ],
+        "query_pos": 3075,
+        "target_pos": 3076,
+        "ground_truth_next_token_id": 22,
+        "ground_truth_logprob": -6.9e-05
+      },
+      "q=5118": {
+        "argmax_token_id": 32524,
+        "top_token_ids": [
+          32524,
+          1305,
+          29548,
+          81344,
+          220,
+          2832,
+          6206,
+          198,
+          5758,
+          18081
+        ],
+        "top_logprobs": [
+          -0.0,
+          -15.875,
+          -17.3125,
+          -17.3125,
+          -17.375,
+          -17.375,
+          -17.375,
+          -17.625,
+          -17.8125,
+          -17.8125
+        ],
+        "query_pos": 5118,
+        "target_pos": 5119,
+        "ground_truth_next_token_id": 32524,
+        "ground_truth_logprob": -0.0
+      },
+      "q=5119": {
+        "argmax_token_id": 3808,
+        "top_token_ids": [
+          3808,
+          55224,
+          198,
+          88762,
+          23173,
+          248046,
+          271,
+          2272,
+          791,
+          248044
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -14.937501,
+          -15.062501,
+          -15.750001,
+          -16.125002,
+          -16.562502,
+          -16.687502,
+          -16.937502,
+          -17.062502,
+          -17.375002
+        ],
+        "query_pos": 5119,
+        "target_pos": 5120,
+        "ground_truth_next_token_id": 3808,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5120": {
+        "argmax_token_id": 23173,
+        "top_token_ids": [
+          23173,
+          198,
+          248044,
+          20066,
+          279,
+          220,
+          82819,
+          47286,
+          19301,
+          5081
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -14.750001,
+          -15.812501,
+          -16.125002,
+          -16.250002,
+          -16.437502,
+          -16.750002,
+          -16.875002,
+          -17.125002,
+          -17.250002
+        ],
+        "query_pos": 5120,
+        "target_pos": 5121,
+        "ground_truth_next_token_id": 23173,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5121": {
+        "argmax_token_id": 21254,
+        "top_token_ids": [
+          21254,
+          5488,
+          22980,
+          75290,
+          198,
+          7213,
+          248044,
+          220,
+          12784,
+          24865
+        ],
+        "top_logprobs": [
+          -9e-06,
+          -12.62501,
+          -13.31251,
+          -13.81251,
+          -14.31251,
+          -14.43751,
+          -14.81251,
+          -14.87501,
+          -15.81251,
+          -16.00001
+        ],
+        "query_pos": 5121,
+        "target_pos": 5122,
+        "ground_truth_next_token_id": 21254,
+        "ground_truth_logprob": -9e-06
+      },
+      "q=5316": {
+        "argmax_token_id": 59452,
+        "top_token_ids": [
+          59452,
+          81382,
+          76558,
+          23334,
+          4785,
+          2360,
+          15202,
+          16735,
+          38535,
+          40558
+        ],
+        "top_logprobs": [
+          -3e-06,
+          -13.125003,
+          -16.625002,
+          -17.125002,
+          -17.312502,
+          -17.625002,
+          -17.875002,
+          -17.937502,
+          -17.937502,
+          -17.937502
+        ],
+        "query_pos": 5316,
+        "target_pos": 5317,
+        "ground_truth_next_token_id": 59452,
+        "ground_truth_logprob": -3e-06
+      },
+      "q=6143": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          20,
+          23,
+          24,
+          15,
+          19,
+          18,
+          16,
+          17
+        ],
+        "top_logprobs": [
+          -0.000128,
+          -9.875128,
+          -10.562628,
+          -11.187628,
+          -11.250128,
+          -11.625128,
+          -12.375128,
+          -12.750128,
+          -13.062628,
+          -13.312628
+        ],
+        "query_pos": 6143,
+        "target_pos": 6144,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.000128
+      }
+    },
+    "continuations": {
+      "S5317_unaligned": {
+        "prompt_len": 5317,
+        "last_query_pos": 5316,
+        "generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 59452,
+          "top_token_ids": [
+            59452,
+            81382,
+            76558,
+            23334,
+            4785,
+            2360,
+            16735,
+            15202,
+            16476,
+            3241
+          ],
+          "top_logprobs": [
+            -3e-06,
+            -13.000003,
+            -16.375002,
+            -16.875002,
+            -17.187502,
+            -17.500002,
+            -17.562502,
+            -17.750002,
+            -17.750002,
+            -17.875002
+          ]
+        }
+      },
+      "S6144_aligned": {
+        "prompt_len": 6144,
+        "last_query_pos": 6143,
+        "generated_token_ids": [
+          21,
+          13,
+          42095,
+          22188,
+          10457,
+          31456,
+          220,
+          24,
+          16,
+          16,
+          23,
+          440,
+          6942,
+          32524,
+          3808,
+          23173
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 21,
+          "top_token_ids": [
+            21,
+            22,
+            20,
+            23,
+            24,
+            15,
+            19,
+            18,
+            16,
+            17
+          ],
+          "top_logprobs": [
+            -0.000127,
+            -10.000127,
+            -10.375127,
+            -11.125127,
+            -11.250127,
+            -11.875127,
+            -12.250127,
+            -12.812627,
+            -12.937627,
+            -13.125127
+          ]
+        }
+      },
+      "S5317_apc_prefix4096_parity": {
+        "prefix_len": 4096,
+        "suffix_len": 1221,
+        "exact_16tok_match": true,
+        "apc_generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ]
+      }
+    }
+  },
+  "nosharing_preview_10kv_bf16": {
+    "kv_cache_dtype": "auto",
+    "boundary_traces": {
+      "q=3070": {
+        "argmax_token_id": 220,
+        "top_token_ids": [
+          220,
+          471,
+          314,
+          819,
+          318,
+          25,
+          1137,
+          283,
+          653,
+          31118
+        ],
+        "top_logprobs": [
+          -8e-05,
+          -12.37508,
+          -12.56258,
+          -12.56258,
+          -12.62508,
+          -13.62508,
+          -13.75008,
+          -13.87508,
+          -14.00008,
+          -14.06258
+        ],
+        "query_pos": 3070,
+        "target_pos": 3071,
+        "ground_truth_next_token_id": 220,
+        "ground_truth_logprob": -8e-05
+      },
+      "q=3071": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          15,
+          16,
+          17,
+          20,
+          18,
+          19,
+          22,
+          220,
+          23
+        ],
+        "top_logprobs": [
+          -0.002796,
+          -6.877796,
+          -7.002796,
+          -7.752796,
+          -8.815296,
+          -9.065296,
+          -9.752796,
+          -10.565296,
+          -10.565296,
+          -10.627796
+        ],
+        "query_pos": 3071,
+        "target_pos": 3072,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.002796
+      },
+      "q=3072": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          17,
+          18,
+          22,
+          19,
+          21,
+          20,
+          23,
+          24
+        ],
+        "top_logprobs": [
+          -9.9e-05,
+          -10.437599,
+          -10.875099,
+          -11.562599,
+          -11.750099,
+          -11.937599,
+          -11.937599,
+          -12.375099,
+          -12.437599,
+          -12.687599
+        ],
+        "query_pos": 3072,
+        "target_pos": 3073,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -9.9e-05
+      },
+      "q=3073": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          21,
+          23,
+          17,
+          19,
+          18,
+          22,
+          20,
+          24
+        ],
+        "top_logprobs": [
+          -0.000104,
+          -10.312604,
+          -11.312604,
+          -11.312604,
+          -11.437604,
+          -11.750104,
+          -12.000104,
+          -12.312604,
+          -12.937604,
+          -13.125104
+        ],
+        "query_pos": 3073,
+        "target_pos": 3074,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -0.000104
+      },
+      "q=3074": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          15,
+          23,
+          20,
+          16,
+          24,
+          18,
+          19,
+          17
+        ],
+        "top_logprobs": [
+          -5.7e-05,
+          -10.437557,
+          -12.125057,
+          -12.125057,
+          -12.625057,
+          -12.812557,
+          -12.937557,
+          -13.312557,
+          -13.500057,
+          -13.625057
+        ],
+        "query_pos": 3074,
+        "target_pos": 3075,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -5.7e-05
+      },
+      "q=3075": {
+        "argmax_token_id": 22,
+        "top_token_ids": [
+          22,
+          23,
+          24,
+          21,
+          20,
+          19,
+          17,
+          16,
+          18,
+          220
+        ],
+        "top_logprobs": [
+          -6.6e-05,
+          -9.875066,
+          -12.125066,
+          -12.312566,
+          -13.187566,
+          -14.750066,
+          -15.187566,
+          -15.312566,
+          -15.437566,
+          -15.625066
+        ],
+        "query_pos": 3075,
+        "target_pos": 3076,
+        "ground_truth_next_token_id": 22,
+        "ground_truth_logprob": -6.6e-05
+      },
+      "q=5118": {
+        "argmax_token_id": 32524,
+        "top_token_ids": [
+          32524,
+          1305,
+          6206,
+          29548,
+          2832,
+          81344,
+          22985,
+          88408,
+          198,
+          18081
+        ],
+        "top_logprobs": [
+          -0.0,
+          -16.375,
+          -16.8125,
+          -17.125,
+          -17.25,
+          -17.25,
+          -17.375,
+          -17.5,
+          -17.625,
+          -17.625
+        ],
+        "query_pos": 5118,
+        "target_pos": 5119,
+        "ground_truth_next_token_id": 32524,
+        "ground_truth_logprob": -0.0
+      },
+      "q=5119": {
+        "argmax_token_id": 3808,
+        "top_token_ids": [
+          3808,
+          55224,
+          198,
+          88762,
+          791,
+          23173,
+          2272,
+          271,
+          248046,
+          2261
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -15.187501,
+          -15.250001,
+          -16.062502,
+          -16.375002,
+          -16.625002,
+          -17.000002,
+          -17.250002,
+          -17.312502,
+          -17.500002
+        ],
+        "query_pos": 5119,
+        "target_pos": 5120,
+        "ground_truth_next_token_id": 3808,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5120": {
+        "argmax_token_id": 23173,
+        "top_token_ids": [
+          23173,
+          198,
+          21254,
+          248044,
+          19301,
+          47286,
+          5081,
+          279,
+          220,
+          82819
+        ],
+        "top_logprobs": [
+          -0.0,
+          -15.875,
+          -16.875,
+          -17.3125,
+          -17.4375,
+          -17.625,
+          -17.875,
+          -18.125,
+          -18.25,
+          -18.3125
+        ],
+        "query_pos": 5120,
+        "target_pos": 5121,
+        "ground_truth_next_token_id": 23173,
+        "ground_truth_logprob": -0.0
+      },
+      "q=5121": {
+        "argmax_token_id": 21254,
+        "top_token_ids": [
+          21254,
+          22980,
+          5488,
+          75290,
+          198,
+          7213,
+          220,
+          248044,
+          12784,
+          24865
+        ],
+        "top_logprobs": [
+          -1.1e-05,
+          -12.625011,
+          -12.875011,
+          -13.562511,
+          -14.125011,
+          -14.250011,
+          -14.687511,
+          -14.937511,
+          -15.250011,
+          -15.687511
+        ],
+        "query_pos": 5121,
+        "target_pos": 5122,
+        "ground_truth_next_token_id": 21254,
+        "ground_truth_logprob": -1.1e-05
+      },
+      "q=5316": {
+        "argmax_token_id": 59452,
+        "top_token_ids": [
+          59452,
+          81382,
+          76558,
+          2360,
+          40558,
+          23334,
+          15202,
+          4785,
+          38535,
+          16735
+        ],
+        "top_logprobs": [
+          -2e-06,
+          -13.250002,
+          -16.437502,
+          -17.250002,
+          -17.250002,
+          -17.375002,
+          -17.437502,
+          -17.750002,
+          -17.812502,
+          -18.062502
+        ],
+        "query_pos": 5316,
+        "target_pos": 5317,
+        "ground_truth_next_token_id": 59452,
+        "ground_truth_logprob": -2e-06
+      },
+      "q=6143": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          24,
+          23,
+          20,
+          15,
+          19,
+          18,
+          13,
+          16
+        ],
+        "top_logprobs": [
+          -0.0001,
+          -9.8126,
+          -11.2501,
+          -11.3751,
+          -11.6876,
+          -11.9376,
+          -13.5626,
+          -13.8751,
+          -14.1876,
+          -14.1876
+        ],
+        "query_pos": 6143,
+        "target_pos": 6144,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.0001
+      }
+    },
+    "continuations": {
+      "S5317_unaligned": {
+        "prompt_len": 5317,
+        "last_query_pos": 5316,
+        "generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 59452,
+          "top_token_ids": [
+            59452,
+            81382,
+            76558,
+            40558,
+            2360,
+            23334,
+            38535,
+            15202,
+            4785,
+            16735
+          ],
+          "top_logprobs": [
+            -2e-06,
+            -13.250002,
+            -16.562502,
+            -17.312502,
+            -17.500002,
+            -17.562502,
+            -17.875002,
+            -17.875002,
+            -17.937502,
+            -17.937502
+          ]
+        }
+      },
+      "S6144_aligned": {
+        "prompt_len": 6144,
+        "last_query_pos": 6143,
+        "generated_token_ids": [
+          21,
+          13,
+          42095,
+          22188,
+          10457,
+          31456,
+          220,
+          24,
+          16,
+          16,
+          23,
+          440,
+          6942,
+          32524,
+          3808,
+          23173
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 21,
+          "top_token_ids": [
+            21,
+            22,
+            24,
+            23,
+            20,
+            15,
+            19,
+            18,
+            198,
+            13
+          ],
+          "top_logprobs": [
+            -0.000119,
+            -9.687619,
+            -11.062619,
+            -11.250119,
+            -11.375119,
+            -11.875119,
+            -13.125119,
+            -13.562619,
+            -13.625119,
+            -13.812619
+          ]
+        }
+      },
+      "S5317_apc_prefix4096_parity": {
+        "prefix_len": 4096,
+        "suffix_len": 1221,
+        "exact_16tok_match": true,
+        "apc_generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ]
+      }
+    }
+  },
+  "lastkv_preview_1kv_fp8_kv": {
+    "kv_cache_dtype": "fp8",
+    "boundary_traces": {
+      "q=3070": {
+        "argmax_token_id": 220,
+        "top_token_ids": [
+          220,
+          318,
+          471,
+          314,
+          819,
+          25,
+          31118,
+          369,
+          653,
+          1137
+        ],
+        "top_logprobs": [
+          -7e-05,
+          -12.625071,
+          -12.812571,
+          -12.937571,
+          -13.000071,
+          -13.750071,
+          -13.875071,
+          -14.062571,
+          -14.062571,
+          -14.093821
+        ],
+        "query_pos": 3070,
+        "target_pos": 3071,
+        "ground_truth_next_token_id": 220,
+        "ground_truth_logprob": -7e-05
+      },
+      "q=3071": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          16,
+          15,
+          17,
+          18,
+          20,
+          19,
+          22,
+          220,
+          24
+        ],
+        "top_logprobs": [
+          -0.002137,
+          -7.252137,
+          -7.377137,
+          -7.752137,
+          -9.064637,
+          -9.127137,
+          -9.939637,
+          -10.502137,
+          -10.627137,
+          -10.689637
+        ],
+        "query_pos": 3071,
+        "target_pos": 3072,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.002137
+      },
+      "q=3072": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          17,
+          18,
+          22,
+          19,
+          21,
+          23,
+          20,
+          24
+        ],
+        "top_logprobs": [
+          -9e-05,
+          -10.50009,
+          -11.00009,
+          -11.75009,
+          -11.81259,
+          -12.00009,
+          -12.25009,
+          -12.50009,
+          -12.62509,
+          -12.87509
+        ],
+        "query_pos": 3072,
+        "target_pos": 3073,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -9e-05
+      },
+      "q=3073": {
+        "argmax_token_id": 15,
+        "top_token_ids": [
+          15,
+          16,
+          23,
+          21,
+          17,
+          19,
+          18,
+          22,
+          24,
+          20
+        ],
+        "top_logprobs": [
+          -0.00016,
+          -10.000159,
+          -10.312659,
+          -10.687659,
+          -11.000159,
+          -11.562659,
+          -11.875159,
+          -12.125159,
+          -12.750159,
+          -12.937659
+        ],
+        "query_pos": 3073,
+        "target_pos": 3074,
+        "ground_truth_next_token_id": 15,
+        "ground_truth_logprob": -0.00016
+      },
+      "q=3074": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          15,
+          23,
+          20,
+          16,
+          24,
+          18,
+          17,
+          19
+        ],
+        "top_logprobs": [
+          -6.7e-05,
+          -10.312567,
+          -11.875067,
+          -11.937567,
+          -12.562567,
+          -12.687567,
+          -12.812567,
+          -13.187567,
+          -13.375067,
+          -13.375067
+        ],
+        "query_pos": 3074,
+        "target_pos": 3075,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -6.7e-05
+      },
+      "q=3075": {
+        "argmax_token_id": 22,
+        "top_token_ids": [
+          22,
+          23,
+          21,
+          24,
+          20,
+          19,
+          16,
+          220,
+          17,
+          15
+        ],
+        "top_logprobs": [
+          -7.6e-05,
+          -9.750075,
+          -11.937575,
+          -12.062575,
+          -13.375075,
+          -14.750075,
+          -14.937575,
+          -14.937575,
+          -15.000075,
+          -15.312575
+        ],
+        "query_pos": 3075,
+        "target_pos": 3076,
+        "ground_truth_next_token_id": 22,
+        "ground_truth_logprob": -7.6e-05
+      },
+      "q=5118": {
+        "argmax_token_id": 32524,
+        "top_token_ids": [
+          32524,
+          1305,
+          220,
+          29548,
+          81344,
+          2832,
+          6206,
+          18081,
+          198,
+          5758
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -15.562501,
+          -16.8125,
+          -16.875,
+          -16.9375,
+          -17.0,
+          -17.0625,
+          -17.25,
+          -17.4375,
+          -17.4375
+        ],
+        "query_pos": 5118,
+        "target_pos": 5119,
+        "ground_truth_next_token_id": 32524,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5119": {
+        "argmax_token_id": 3808,
+        "top_token_ids": [
+          3808,
+          55224,
+          198,
+          23173,
+          88762,
+          791,
+          248046,
+          2272,
+          271,
+          2261
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -15.062501,
+          -15.250001,
+          -15.875001,
+          -15.875001,
+          -16.562502,
+          -16.625002,
+          -16.812502,
+          -16.875002,
+          -17.187502
+        ],
+        "query_pos": 5119,
+        "target_pos": 5120,
+        "ground_truth_next_token_id": 3808,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5120": {
+        "argmax_token_id": 23173,
+        "top_token_ids": [
+          23173,
+          198,
+          248044,
+          20066,
+          279,
+          220,
+          47286,
+          82819,
+          5081,
+          19301
+        ],
+        "top_logprobs": [
+          -1e-06,
+          -15.000001,
+          -16.1875,
+          -16.25,
+          -16.4375,
+          -16.9375,
+          -17.1875,
+          -17.1875,
+          -17.3125,
+          -17.375
+        ],
+        "query_pos": 5120,
+        "target_pos": 5121,
+        "ground_truth_next_token_id": 23173,
+        "ground_truth_logprob": -1e-06
+      },
+      "q=5121": {
+        "argmax_token_id": 21254,
+        "top_token_ids": [
+          21254,
+          5488,
+          22980,
+          75290,
+          198,
+          7213,
+          248044,
+          220,
+          83441,
+          12784
+        ],
+        "top_logprobs": [
+          -7e-06,
+          -13.125008,
+          -13.250008,
+          -13.750008,
+          -14.687508,
+          -14.812508,
+          -15.000008,
+          -15.187508,
+          -16.000008,
+          -16.062508
+        ],
+        "query_pos": 5121,
+        "target_pos": 5122,
+        "ground_truth_next_token_id": 21254,
+        "ground_truth_logprob": -7e-06
+      },
+      "q=5316": {
+        "argmax_token_id": 59452,
+        "top_token_ids": [
+          59452,
+          81382,
+          76558,
+          4785,
+          23334,
+          2360,
+          15202,
+          40558,
+          5382,
+          16735
+        ],
+        "top_logprobs": [
+          -3e-06,
+          -13.125003,
+          -16.375002,
+          -17.312502,
+          -17.375002,
+          -17.500002,
+          -17.687502,
+          -17.750002,
+          -18.000002,
+          -18.000002
+        ],
+        "query_pos": 5316,
+        "target_pos": 5317,
+        "ground_truth_next_token_id": 59452,
+        "ground_truth_logprob": -3e-06
+      },
+      "q=6143": {
+        "argmax_token_id": 21,
+        "top_token_ids": [
+          21,
+          22,
+          20,
+          23,
+          24,
+          15,
+          19,
+          18,
+          16,
+          17
+        ],
+        "top_logprobs": [
+          -0.000134,
+          -9.937634,
+          -10.250134,
+          -11.062634,
+          -11.187634,
+          -11.812634,
+          -12.375134,
+          -12.812634,
+          -13.062634,
+          -13.375134
+        ],
+        "query_pos": 6143,
+        "target_pos": 6144,
+        "ground_truth_next_token_id": 21,
+        "ground_truth_logprob": -0.000134
+      }
+    },
+    "continuations": {
+      "S5317_unaligned": {
+        "prompt_len": 5317,
+        "last_query_pos": 5316,
+        "generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 59452,
+          "top_token_ids": [
+            59452,
+            81382,
+            76558,
+            23334,
+            4785,
+            2360,
+            16476,
+            15202,
+            16735,
+            94692
+          ],
+          "top_logprobs": [
+            -3e-06,
+            -12.875003,
+            -16.125004,
+            -16.812504,
+            -17.062504,
+            -17.437504,
+            -17.625004,
+            -17.687504,
+            -17.750004,
+            -17.812504
+          ]
+        }
+      },
+      "S6144_aligned": {
+        "prompt_len": 6144,
+        "last_query_pos": 6143,
+        "generated_token_ids": [
+          21,
+          13,
+          42095,
+          22188,
+          10457,
+          31456,
+          220,
+          24,
+          16,
+          16,
+          23,
+          440,
+          6942,
+          32524,
+          3808,
+          23173
+        ],
+        "first_step_top10": {
+          "argmax_token_id": 21,
+          "top_token_ids": [
+            21,
+            22,
+            20,
+            23,
+            24,
+            15,
+            19,
+            18,
+            16,
+            17
+          ],
+          "top_logprobs": [
+            -0.000118,
+            -10.000117,
+            -10.750117,
+            -10.937617,
+            -11.125117,
+            -12.062617,
+            -12.687617,
+            -12.937617,
+            -13.187617,
+            -13.437617
+          ]
+        }
+      },
+      "S5317_apc_prefix4096_parity": {
+        "prefix_len": 4096,
+        "suffix_len": 1221,
+        "exact_16tok_match": true,
+        "apc_generated_token_ids": [
+          59452,
+          14,
+          19749,
+          5940,
+          60,
+          8338,
+          5020,
+          220,
+          23,
+          22,
+          25,
+          279,
+          52448,
+          24261,
+          12076,
+          36367
+        ]
+      }
+    }
+  },
+  "deep_zone_comparisons": {
+    "nosharing_10kv_bf16_vs_lastkv_1kv_bf16": {
+      "deep_zone_query_range": [
+        3072,
+        16382
+      ],
+      "num_positions": 13311,
+      "mean_kl_topk_tail": 0.00572,
+      "top1_agreement_pct": 99.86,
+      "ref_mean_ce": 0.00461,
+      "cand_mean_ce": 0.00777,
+      "delta_ce": 0.00316,
+      "ppl_ratio": 1.00316
+    },
+    "lastkv_1kv_bf16_vs_lastkv_1kv_fp8_kv": {
+      "deep_zone_query_range": [
+        3072,
+        16382
+      ],
+      "num_positions": 13311,
+      "mean_kl_topk_tail": 0.00023,
+      "top1_agreement_pct": 99.98,
+      "ref_mean_ce": 0.00777,
+      "cand_mean_ce": 0.00784,
+      "delta_ce": 7e-05,
+      "ppl_ratio": 1.00007
+    }
+  }
+}

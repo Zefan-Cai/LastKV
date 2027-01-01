@@ -36,6 +36,7 @@ from lastkv.models.video_h3.modeling_h3 import (
     H3ForwardOutput,
     LastKVH3Model,
     OwnHist,
+    StaticAKVHistoryBuffer,
     StaticKVBuffer,
     make_chunk_inputs,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "AKVHistory",
     "OwnHist",
     "H3ForwardOutput",
+    "StaticAKVHistoryBuffer",
     "StaticKVBuffer",
     "LastKVH3Model",
     "AKVTurboWorkspace",
