@@ -63,6 +63,13 @@ except Exception:
     _fla_recurrent_gdn = None
     _FLA_AVAILABLE = False
 
+_TRITON_CHUNK_GDN = None
+if not _FLA_AVAILABLE:
+    try:
+        from qwen4.qwen4_kernels import triton_chunk_gated_delta_rule as _TRITON_CHUNK_GDN
+    except Exception:
+        _TRITON_CHUNK_GDN = None
+
 
 @dataclass
 class LastKVQwen3_5Config:
@@ -600,6 +607,43 @@ class LastKVQwen3_5Model(nn.Module):
                     output_final_state=return_state,
                     use_qk_l2norm_in_kernel=True,
                 )
+            elif (
+                self.retrofit_config.use_fla_gdn
+                and _TRITON_CHUNK_GDN is not None
+                and norm_h.is_cuda
+                and (S % 64 == 0)
+            ):
+                if S <= 65536:
+                    core_out, new_rec = _TRITON_CHUNK_GDN(
+                        q.contiguous(),
+                        k.contiguous(),
+                        v.contiguous(),
+                        g=g.contiguous(),
+                        beta=beta.contiguous(),
+                        chunk_size=64,
+                        initial_state=rec_state,
+                        output_final_state=return_state,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                else:
+                    seg_outs: List[torch.Tensor] = []
+                    cur_st = rec_state
+                    for seg_s in range(0, S, 65536):
+                        seg_e = min(seg_s + 65536, S)
+                        so, cur_st = _TRITON_CHUNK_GDN(
+                            q[:, seg_s:seg_e].contiguous(),
+                            k[:, seg_s:seg_e].contiguous(),
+                            v[:, seg_s:seg_e].contiguous(),
+                            g=g[:, seg_s:seg_e].contiguous(),
+                            beta=beta[:, seg_s:seg_e].contiguous(),
+                            chunk_size=64,
+                            initial_state=cur_st,
+                            output_final_state=(return_state or seg_e < S),
+                            use_qk_l2norm_in_kernel=True,
+                        )
+                        seg_outs.append(so)
+                    core_out = torch.cat(seg_outs, dim=1)
+                    new_rec = cur_st if return_state else None
             else:
                 core_out, new_rec = _torch_chunk_gdn_ref(
                     q, k, v, g=g, beta=beta, initial_state=rec_state, output_final_state=return_state
@@ -747,11 +791,18 @@ class LastKVQwen3_5Model(nn.Module):
         )
         return torch.cat([o_own[:, :, :q_skip, :], o_merged_act], dim=2)
 
-    def _forward_layer_major_full_kv(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def _forward_layer_major_full_kv(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        aux_collector: Optional[Dict[str, Any]] = None,
+    ) -> torch.Tensor:
         """1-shot Layer-Major Full-KV forward (used for teacher mode AND S <= chunk_size short-context bypass)."""
         hidden = self.text_model.embed_tokens(input_ids)
         cos, sin = self._compute_mrope_cos_sin(hidden, start_pos=0)
         use_ckpt = self.retrofit_config.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        collect_ao = bool(aux_collector is not None and aux_collector.get("collect_attn_out"))
+        deep_start = min(input_ids.size(1), self.retrofit_config.chunk_size + self.retrofit_config.sink_tokens)
 
         for l_idx, layer in enumerate(self.text_model.layers):
             if self.layer_types[l_idx] == "linear_attention":
@@ -761,8 +812,8 @@ class LastKVQwen3_5Model(nn.Module):
 
                 hidden = torch_checkpoint(_gdn_fn, hidden, use_reentrant=False) if use_ckpt else _gdn_fn(hidden)
             else:
-                def _attn_fn(h, _layer=layer):
-                    q, k, v, gate = self._project_full_attn(_layer.self_attn, _layer.input_layernorm(h), cos, sin)
+                if collect_ao and l_idx in self.consumer_to_donor and not use_ckpt:
+                    q, k, v, gate = self._project_full_attn(layer.self_attn, layer.input_layernorm(hidden), cos, sin)
                     out_bshd = dispatch_single_zone_causal_attn(
                         q.transpose(1, 2).contiguous(),
                         k.transpose(1, 2).contiguous(),
@@ -770,11 +821,38 @@ class LastKVQwen3_5Model(nn.Module):
                         window_size=None,
                         softmax_scale=self.scaling,
                     )
-                    return self._finish_full_layer(_layer, h, out_bshd.transpose(1, 2), gate)
+                    ao_bhsd = out_bshd.transpose(1, 2)
+                    if deep_start < input_ids.size(1):
+                        ao_slice = ao_bhsd[:, :, deep_start:, :].detach()
+                        if input_ids.size(1) >= 98304 and ao_slice.is_cuda:
+                            ao_slice = ao_slice.to("cpu", non_blocking=True)
+                        aux_collector.setdefault("attn_out", {})[l_idx] = ao_slice
+                    hidden = self._finish_full_layer(layer, hidden, ao_bhsd, gate)
+                else:
+                    def _attn_fn(h, _layer=layer):
+                        q, k, v, gate = self._project_full_attn(_layer.self_attn, _layer.input_layernorm(h), cos, sin)
+                        out_bshd = dispatch_single_zone_causal_attn(
+                            q.transpose(1, 2).contiguous(),
+                            k.transpose(1, 2).contiguous(),
+                            v.transpose(1, 2).contiguous(),
+                            window_size=None,
+                            softmax_scale=self.scaling,
+                        )
+                        return self._finish_full_layer(_layer, h, out_bshd.transpose(1, 2), gate)
 
-                hidden = torch_checkpoint(_attn_fn, hidden, use_reentrant=False) if use_ckpt else _attn_fn(hidden)
+                    hidden = torch_checkpoint(_attn_fn, hidden, use_reentrant=False) if use_ckpt else _attn_fn(hidden)
 
         return self.text_model.norm(hidden)
+
+    @staticmethod
+    def _adapter_zero_touch(adapter: Optional[PartialRoPEDualSubspaceAdapter], ref: torch.Tensor) -> torch.Tensor:
+        if adapter is None:
+            return ref.new_zeros(())
+        z = ref.new_zeros((), dtype=torch.float32)
+        for p in adapter.parameters():
+            if p.requires_grad:
+                z = z + p.float().sum() * 0.0
+        return z.to(ref.dtype)
 
     def forward_hidden(
         self,
@@ -782,18 +860,26 @@ class LastKVQwen3_5Model(nn.Module):
         *,
         force_full_kv: bool = False,
         pinned_full_kv_spans: SpansInput = None,
+        anneal_lambda_map: Optional[Dict[int, float]] = None,
+        aux_collector: Optional[Dict[str, Any]] = None,
+        teacher_aux: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Compute final normalized text hidden states under LastKV (or Full-KV when ``force_full_kv=True``)."""
         B, S = input_ids.shape
         C = self.retrofit_config.chunk_size
         # Zero-overhead R04 short-context bypass: for S <= C, every token is inside chunk 0 (no donor read!)
         if force_full_kv or S <= C:
-            return self._forward_layer_major_full_kv(input_ids)
+            return self._forward_layer_major_full_kv(input_ids, aux_collector=aux_collector)
 
         sink = self.retrofit_config.sink_tokens
+        deep_start = C + sink
         max_donor = max(self.donor_layers)
         chunk_end_layer = max_donor + 1
         use_ckpt = self.retrofit_config.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        t_attn_map: Dict[int, torch.Tensor] = (
+            teacher_aux.get("attn_out", {}) if (teacher_aux is not None and isinstance(teacher_aux, dict)) else {}
+        )
+        prefix_attn_loss_acc: Dict[int, List[Tuple[torch.Tensor, int]]] = {}
 
         # Normalize optional pinned full-KV spans (e.g. mid-turn dynamic tool definitions)
         norm_spans = normalize_batch_pinned_spans(pinned_full_kv_spans, B, seq_len=S)
@@ -819,6 +905,11 @@ class LastKVQwen3_5Model(nn.Module):
         donor_hist: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {d: [] for d in self.donor_layers}
         consumer_prev: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]] = {
             l: None for l in range(chunk_end_layer) if l in self.consumer_to_donor
+        }
+        consumer_full_hist: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {
+            l: []
+            for l in range(chunk_end_layer)
+            if l in self.consumer_to_donor and float((anneal_lambda_map or {}).get(l, 1.0)) < 1.0
         }
         consumer_pin_kv: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {
             l: [] for l in range(chunk_end_layer) if l in self.consumer_to_donor
@@ -883,11 +974,15 @@ class LastKVQwen3_5Model(nn.Module):
                 else:
                     d_id = self.consumer_to_donor[l_idx]
                     adapter = self.adapters[str(l_idx)] if str(l_idx) in self.adapters else None
+                    lam_l = float((anneal_lambda_map or {}).get(l_idx, 1.0))
                     prev_kv = consumer_prev[l_idx]
                     d_past = donor_hist[d_id][:n_prev_chunks]
                     d_past_k = tuple(x[0] for x in d_past)
                     d_past_v = tuple(x[1] for x in d_past)
                     n_don_chunks = len(d_past_k)
+                    c_full_k = tuple(x[0] for x in consumer_full_hist[l_idx]) if l_idx in consumer_full_hist else ()
+                    c_full_v = tuple(x[1] for x in consumer_full_hist[l_idx]) if l_idx in consumer_full_hist else ()
+                    n_cfull = len(c_full_k)
                     if consumer_pin_kv[l_idx]:
                         k_pin_c = torch.cat([x[0] for x in consumer_pin_kv[l_idx]], dim=2)
                         v_pin_c = torch.cat([x[1] for x in consumer_pin_kv[l_idx]], dim=2)
@@ -897,6 +992,16 @@ class LastKVQwen3_5Model(nn.Module):
                     pk_prev = prev_kv[0] if prev_kv is not None else None
                     pv_prev = prev_kv[1] if prev_kv is not None else None
 
+                    # Optional deep-zone teacher attention output slice for this chunk
+                    t_ao_chunk: Optional[torch.Tensor] = None
+                    ov_lo = max(c_start, deep_start)
+                    ov_hi = c_end
+                    ov_len = max(0, ov_hi - ov_lo)
+                    if ov_len > 0 and l_idx in t_attn_map and lam_l > 0.0:
+                        t_ao_chunk = t_attn_map[l_idx][:, :, ov_lo - deep_start : ov_hi - deep_start, :].to(
+                            device=h_chunk.device, non_blocking=True
+                        )
+
                     def _cons_fn(
                         h,
                         pkp,
@@ -904,7 +1009,8 @@ class LastKVQwen3_5Model(nn.Module):
                         kpc,
                         vpc,
                         ppc,
-                        *flat_donor,
+                        tao_c,
+                        *flat_kv,
                         _layer=layer,
                         _ad=adapter,
                         _cc=cos_c,
@@ -912,6 +1018,10 @@ class LastKVQwen3_5Model(nn.Module):
                         _cs=c_start,
                         _npc=n_prev_chunks,
                         _ndc=n_don_chunks,
+                        _ncf=n_cfull,
+                        _lam=lam_l,
+                        _ov_off=(ov_lo - c_start),
+                        _ov_len=ov_len,
                     ):
                         q_l, kc_l, vc_l, g_l = self._project_full_attn(_layer.self_attn, _layer.input_layernorm(h), _cc, _sc)
                         if _npc == 0 or pkp is None:
@@ -924,27 +1034,58 @@ class LastKVQwen3_5Model(nn.Module):
                             )
                             ao = ao_bshd.transpose(1, 2)
                         else:
-                            kdc = torch.cat(flat_donor[:_ndc], dim=2) if _ndc > 0 else None
-                            vdc = torch.cat(flat_donor[_ndc:], dim=2) if _ndc > 0 else None
+                            kdc = torch.cat(flat_kv[:_ndc], dim=2) if _ndc > 0 else None
+                            vdc = torch.cat(flat_kv[_ndc : 2 * _ndc], dim=2) if _ndc > 0 else None
                             k_loc = torch.cat([pkp, kc_l], dim=2)
                             v_loc = torch.cat([pvp, vc_l], dim=2)
-                            ao = self._consumer_sliding_1c_attn(
-                                q_l,
-                                k_loc,
-                                v_loc,
-                                kdc,
-                                vdc,
-                                c_start=_cs,
-                                k_pin=kpc,
-                                v_pin=vpc,
-                                pin_positions=ppc,
-                                donor_excluded_mask=pin_mask_global,
-                                adapter=_ad,
-                            )
-                        return self._finish_full_layer(_layer, h, ao, g_l), kc_l, vc_l
+                            if _lam <= 0.0:
+                                k_fa = torch.cat([*flat_kv[2 * _ndc : 2 * _ndc + _ncf], kc_l], dim=2)
+                                v_fa = torch.cat([*flat_kv[2 * _ndc + _ncf :], vc_l], dim=2)
+                                ao = dispatch_single_zone_causal_attn(
+                                    q_l.transpose(1, 2).contiguous(),
+                                    k_fa.transpose(1, 2).contiguous(),
+                                    v_fa.transpose(1, 2).contiguous(),
+                                    window_size=None,
+                                    softmax_scale=self.scaling,
+                                ).transpose(1, 2)
+                                ao = ao + self._adapter_zero_touch(_ad, ao)
+                            else:
+                                ao_lkv = self._consumer_sliding_1c_attn(
+                                    q_l,
+                                    k_loc,
+                                    v_loc,
+                                    kdc,
+                                    vdc,
+                                    c_start=_cs,
+                                    k_pin=kpc,
+                                    v_pin=vpc,
+                                    pin_positions=ppc,
+                                    donor_excluded_mask=pin_mask_global,
+                                    adapter=_ad,
+                                )
+                                if _lam < 1.0:
+                                    k_fa = torch.cat([*flat_kv[2 * _ndc : 2 * _ndc + _ncf], kc_l], dim=2)
+                                    v_fa = torch.cat([*flat_kv[2 * _ndc + _ncf :], vc_l], dim=2)
+                                    ao_full = dispatch_single_zone_causal_attn(
+                                        q_l.transpose(1, 2).contiguous(),
+                                        k_fa.transpose(1, 2).contiguous(),
+                                        v_fa.transpose(1, 2).contiguous(),
+                                        window_size=None,
+                                        softmax_scale=self.scaling,
+                                    ).transpose(1, 2)
+                                    ao = (1.0 - _lam) * ao_full + _lam * ao_lkv
+                                else:
+                                    ao = ao_lkv
+                        if tao_c is not None and _ov_len > 0:
+                            ao_ov = ao[:, :, _ov_off : _ov_off + _ov_len, :].float()
+                            tf = tao_c.float()
+                            a_loss = (ao_ov - tf).pow(2).mean() / (tf.pow(2).mean() + 1e-6)
+                        else:
+                            a_loss = h.new_zeros((), dtype=torch.float32)
+                        return self._finish_full_layer(_layer, h, ao, g_l), kc_l, vc_l, a_loss
 
                     if use_ckpt:
-                        h_chunk, k_curr, v_curr = torch_checkpoint(
+                        h_chunk, k_curr, v_curr, c_aloss = torch_checkpoint(
                             _cons_fn,
                             h_chunk,
                             pk_prev,
@@ -952,14 +1093,32 @@ class LastKVQwen3_5Model(nn.Module):
                             k_pin_c,
                             v_pin_c,
                             p_pos_c,
+                            t_ao_chunk,
                             *d_past_k,
                             *d_past_v,
+                            *c_full_k,
+                            *c_full_v,
                             use_reentrant=False,
                         )
                     else:
-                        h_chunk, k_curr, v_curr = _cons_fn(
-                            h_chunk, pk_prev, pv_prev, k_pin_c, v_pin_c, p_pos_c, *d_past_k, *d_past_v
+                        h_chunk, k_curr, v_curr, c_aloss = _cons_fn(
+                            h_chunk,
+                            pk_prev,
+                            pv_prev,
+                            k_pin_c,
+                            v_pin_c,
+                            p_pos_c,
+                            t_ao_chunk,
+                            *d_past_k,
+                            *d_past_v,
+                            *c_full_k,
+                            *c_full_v,
                         )
+
+                    if t_ao_chunk is not None and ov_len > 0:
+                        prefix_attn_loss_acc.setdefault(l_idx, []).append((c_aloss, ov_len))
+                    if l_idx in consumer_full_hist:
+                        consumer_full_hist[l_idx].append((k_curr, v_curr))
 
                     # Record sink tokens (chunk 0) and any pinned tool-schema tokens from this chunk
                     keep_local = torch.zeros(q_len, dtype=torch.bool, device=h_chunk.device)
@@ -979,6 +1138,12 @@ class LastKVQwen3_5Model(nn.Module):
                     consumer_prev[l_idx] = (k_curr, v_curr)
 
             chunk_outputs.append(h_chunk)
+
+        if teacher_aux is not None and prefix_attn_loss_acc:
+            for _l_id, parts in sorted(prefix_attn_loss_acc.items()):
+                tot_n = float(sum(n for _, n in parts))
+                w_loss = sum(ls * (float(n) / tot_n) for ls, n in parts)
+                teacher_aux.setdefault("attn_losses", []).append(w_loss)
 
         hidden_mid = torch.cat(chunk_outputs, dim=1)
 
@@ -1002,53 +1167,94 @@ class LastKVQwen3_5Model(nn.Module):
                     d_id = self.consumer_to_donor[l_idx]
                     k_don_full, v_don_full = donor_kv_full[d_id]
                     adapter = self.adapters[str(l_idx)] if str(l_idx) in self.adapters else None
+                    lam_l = float((anneal_lambda_map or {}).get(l_idx, 1.0))
+                    t_ao_tr = t_attn_map.get(l_idx) if (lam_l > 0.0 and deep_start < S) else None
 
-                    def _tr_full(h, kd, vd, _layer=layer, _ad=adapter):
+                    def _tr_full(h, kd, vd, tao_t, _layer=layer, _ad=adapter, _lam=lam_l):
                         q, k_own, v_own, gate = self._project_full_attn(
                             _layer.self_attn, _layer.input_layernorm(h), cos_full, sin_full
                         )
-                        # First C tokens: pure local causal
-                        out_head = dispatch_single_zone_causal_attn(
-                            q[:, :, :C, :].transpose(1, 2).contiguous(),
-                            k_own[:, :, :C, :].transpose(1, 2).contiguous(),
-                            v_own[:, :, :C, :].transpose(1, 2).contiguous(),
-                            window_size=None,
-                            softmax_scale=self.scaling,
-                        ).transpose(1, 2)
-                        # Tail tokens [C .. S): exact 3-zone sliding_1c
-                        keep_pin = torch.zeros(S, dtype=torch.bool, device=q.device)
-                        if sink > 0:
-                            keep_pin[: min(sink, S)] = True
-                        if pin_mask_global is not None:
-                            keep_pin |= pin_mask_global
-                        if keep_pin.any():
-                            p_idx = torch.nonzero(keep_pin, as_tuple=False).squeeze(-1)
-                            k_pin_t = k_own[:, :, p_idx, :]
-                            v_pin_t = v_own[:, :, p_idx, :]
+                        if _lam <= 0.0:
+                            attn_out = dispatch_single_zone_causal_attn(
+                                q.transpose(1, 2).contiguous(),
+                                k_own.transpose(1, 2).contiguous(),
+                                v_own.transpose(1, 2).contiguous(),
+                                window_size=None,
+                                softmax_scale=self.scaling,
+                            ).transpose(1, 2)
+                            attn_out = attn_out + self._adapter_zero_touch(_ad, attn_out)
                         else:
-                            k_pin_t = v_pin_t = p_idx = None
+                            # First C tokens: pure local causal
+                            out_head = dispatch_single_zone_causal_attn(
+                                q[:, :, :C, :].transpose(1, 2).contiguous(),
+                                k_own[:, :, :C, :].transpose(1, 2).contiguous(),
+                                v_own[:, :, :C, :].transpose(1, 2).contiguous(),
+                                window_size=None,
+                                softmax_scale=self.scaling,
+                            ).transpose(1, 2)
+                            # Tail tokens [C .. S): exact 3-zone sliding_1c
+                            keep_pin = torch.zeros(S, dtype=torch.bool, device=q.device)
+                            if sink > 0:
+                                keep_pin[: min(sink, S)] = True
+                            if pin_mask_global is not None:
+                                keep_pin |= pin_mask_global
+                            if keep_pin.any():
+                                p_idx = torch.nonzero(keep_pin, as_tuple=False).squeeze(-1)
+                                k_pin_t = k_own[:, :, p_idx, :]
+                                v_pin_t = v_own[:, :, p_idx, :]
+                            else:
+                                k_pin_t = v_pin_t = p_idx = None
 
-                        out_tail = self._consumer_sliding_1c_attn(
-                            q[:, :, C:, :],
-                            k_own,
-                            v_own,
-                            kd[:, :, : S - C, :],
-                            vd[:, :, : S - C, :],
-                            c_start=C,
-                            k_pin=k_pin_t,
-                            v_pin=v_pin_t,
-                            pin_positions=p_idx,
-                            donor_excluded_mask=pin_mask_global,
-                            adapter=_ad,
+                            out_tail = self._consumer_sliding_1c_attn(
+                                q[:, :, C:, :],
+                                k_own,
+                                v_own,
+                                kd[:, :, : S - C, :],
+                                vd[:, :, : S - C, :],
+                                c_start=C,
+                                k_pin=k_pin_t,
+                                v_pin=v_pin_t,
+                                pin_positions=p_idx,
+                                donor_excluded_mask=pin_mask_global,
+                                adapter=_ad,
+                            )
+                            attn_lkv = torch.cat([out_head, out_tail], dim=2)
+                            if _lam < 1.0:
+                                attn_full = dispatch_single_zone_causal_attn(
+                                    q.transpose(1, 2).contiguous(),
+                                    k_own.transpose(1, 2).contiguous(),
+                                    v_own.transpose(1, 2).contiguous(),
+                                    window_size=None,
+                                    softmax_scale=self.scaling,
+                                ).transpose(1, 2)
+                                attn_out = (1.0 - _lam) * attn_full + _lam * attn_lkv
+                            else:
+                                attn_out = attn_lkv
+
+                        if tao_t is not None and deep_start < S:
+                            ao_d = attn_out[:, :, deep_start:, :]
+                            d_len = ao_d.size(2)
+                            num_acc = h.new_zeros((), dtype=torch.float32)
+                            den_acc = h.new_zeros((), dtype=torch.float32)
+                            for ts in range(0, d_len, 16384):
+                                te = min(ts + 16384, d_len)
+                                tf_s = tao_t[:, :, ts:te, :].to(device=ao_d.device, dtype=torch.float32)
+                                ad_s = ao_d[:, :, ts:te, :].float()
+                                num_acc = num_acc + (ad_s - tf_s).pow(2).sum()
+                                den_acc = den_acc + tf_s.pow(2).sum()
+                            tr_al = num_acc / (den_acc + 1e-6)
+                        else:
+                            tr_al = h.new_zeros((), dtype=torch.float32)
+                        return self._finish_full_layer(_layer, h, attn_out, gate), tr_al
+
+                    if use_ckpt:
+                        hidden_mid, tr_aloss = torch_checkpoint(
+                            _tr_full, hidden_mid, k_don_full, v_don_full, t_ao_tr, use_reentrant=False
                         )
-                        attn_out = torch.cat([out_head, out_tail], dim=2)
-                        return self._finish_full_layer(_layer, h, attn_out, gate)
-
-                    hidden_mid = (
-                        torch_checkpoint(_tr_full, hidden_mid, k_don_full, v_don_full, use_reentrant=False)
-                        if use_ckpt
-                        else _tr_full(hidden_mid, k_don_full, v_don_full)
-                    )
+                    else:
+                        hidden_mid, tr_aloss = _tr_full(hidden_mid, k_don_full, v_don_full, t_ao_tr)
+                    if teacher_aux is not None and t_ao_tr is not None:
+                        teacher_aux.setdefault("attn_losses", []).append(tr_aloss)
 
         return self.text_model.norm(hidden_mid)
 
@@ -1060,11 +1266,17 @@ class LastKVQwen3_5Model(nn.Module):
         force_full_kv: bool = False,
         return_logits: Optional[bool] = None,
         pinned_full_kv_spans: SpansInput = None,
+        anneal_lambda_map: Optional[Dict[int, float]] = None,
+        aux_collector: Optional[Dict[str, Any]] = None,
+        teacher_aux: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         hidden = self.forward_hidden(
             input_ids,
             force_full_kv=force_full_kv,
             pinned_full_kv_spans=pinned_full_kv_spans,
+            anneal_lambda_map=anneal_lambda_map,
+            aux_collector=aux_collector,
+            teacher_aux=teacher_aux,
         )
         want_logits = (labels is None) if return_logits is None else bool(return_logits)
         out: Dict[str, Any] = {"hidden_states": hidden}
@@ -1274,8 +1486,16 @@ class LastKVQwen3_5Model(nn.Module):
         seq = torch.cat(generated, dim=1)
         return seq, self.cache_memory_report(B, seq.shape[1], dtype=dtype)
 
-    def export_lastkv_checkpoint(self, save_dir: str, tokenizer: Any = None) -> str:
-        """Export HF weights, ``lastkv_alphas.safetensors``, and portable relative ``lastkv_*`` config metadata."""
+    def export_lastkv_checkpoint(
+        self,
+        save_dir: str,
+        tokenizer: Any = None,
+        processor: Any = None,
+        source_model_dir: Optional[str] = None,
+    ) -> str:
+        """Export HF weights, ``lastkv_alphas.safetensors``, VLM processor files, and portable ``lastkv_*`` config."""
+        import shutil
+
         os.makedirs(save_dir, exist_ok=True)
         if hasattr(self.base_model, "save_pretrained"):
             self.base_model.save_pretrained(save_dir, safe_serialization=True)
@@ -1284,8 +1504,25 @@ class LastKVQwen3_5Model(nn.Module):
                 {k: v.detach().cpu().contiguous() for k, v in self.base_model.state_dict().items()},
                 os.path.join(save_dir, "model.safetensors"),
             )
-        if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+        if processor is not None and hasattr(processor, "save_pretrained"):
+            processor.save_pretrained(save_dir)
+        elif tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
             tokenizer.save_pretrained(save_dir)
+
+        src_dir = source_model_dir or getattr(getattr(self.base_model, "config", None), "_name_or_path", None)
+        if isinstance(src_dir, str) and os.path.isdir(src_dir):
+            for aux_name in (
+                "preprocessor_config.json",
+                "video_preprocessor_config.json",
+                "merges.txt",
+                "vocab.json",
+                "chat_template.jinja",
+                "LICENSE",
+            ):
+                src_p = os.path.join(src_dir, aux_name)
+                dst_p = os.path.join(save_dir, aux_name)
+                if os.path.isfile(src_p) and not os.path.exists(dst_p):
+                    shutil.copy2(src_p, dst_p)
 
         alpha_sd: Dict[str, torch.Tensor] = {}
         for l_str, ad in self.adapters.items():

@@ -131,3 +131,54 @@ def test_qwen3_5_short_bypass_parity_and_full_pipeline() -> None:
             h1 = wrapped.forward_hidden(x_long)
             h2 = reloaded.forward_hidden(x_long)
         assert torch.allclose(h1, h2, atol=1e-4, rtol=1e-4)
+
+
+def test_qwen3_5_anneal_attn_loss_and_fp32_master_adamw() -> None:
+    from lastkv.models.qwen3_5.train_qwen3_5_lastkv import FP32MasterAdamW, _configure_param_groups
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(7)
+    base = _tiny_qwen3_5_model(device)
+    teacher = retrofit_qwen3_5(
+        base,
+        LastKVQwen3_5Config(
+            donor_layers=(3,), chunk_size=16, sink_tokens=4, dyn_rank=0, gated_dyn=False, use_dual_subspace=False, use_fla_gdn=False
+        ),
+    )
+    student = retrofit_qwen3_5(
+        _tiny_qwen3_5_model(device),
+        LastKVQwen3_5Config(
+            donor_layers=(3,), chunk_size=16, sink_tokens=4, dyn_rank=8, gated_dyn=True, use_fla_gdn=False
+        ),
+    )
+    x = torch.randint(0, 256, (1, 48), device=device)
+
+    # Teacher full-KV attn capture
+    t_aux = {"collect_attn_out": True}
+    with torch.no_grad():
+        teacher.forward_hidden(x, force_full_kv=True, aux_collector=t_aux)
+    assert 7 in t_aux["attn_out"]
+    assert t_aux["attn_out"][7].shape == (1, 4, 48 - 20, 32)
+
+    # Anneal lam=0.0 touches adapter params cleanly (DDP find_unused_parameters=False safe)
+    groups, counts, _, _ = _configure_param_groups(
+        student, stage="joint", lr=1e-4, mkmv_lr=5e-4, dyn_lr=2e-4, donor_write_lr=2e-4, gdn_lr=5e-5
+    )
+    assert counts["mkmv"] > 0 and counts["donor_write_bus"] > 0 and counts["gdn_attn"] > 0
+    opt = FP32MasterAdamW(groups)
+
+    student.train()
+    h_p1 = student.forward_hidden(x, anneal_lambda_map={7: 0.0}, teacher_aux=t_aux)
+    h_p1.pow(2).mean().backward()
+    assert student.adapters["7"].mv.grad is not None
+    opt.zero_grad()
+
+    # Anneal lam=0.5 produces finite attn_losses with non-zero grad
+    t_aux["attn_losses"] = []
+    h_p2 = student.forward_hidden(x, anneal_lambda_map={7: 0.5}, teacher_aux=t_aux)
+    assert len(t_aux["attn_losses"]) == 1
+    loss = h_p2.pow(2).mean() + t_aux["attn_losses"][0]
+    assert torch.isfinite(loss)
+    loss.backward()
+    opt.step()
+    assert student.adapters["7"].mv.isfinite().all()

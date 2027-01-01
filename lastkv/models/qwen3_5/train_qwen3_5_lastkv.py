@@ -1,21 +1,28 @@
-"""Multi-GPU Same-Weight Deep-Chunk KL + CE Trainer for ``LastKV-Qwen3.5-4B`` (``8L -> 1L [L23]``).
+"""Multi-GPU Frozen-Teacher Deep-Chunk KL + Attn-MSE + CE Trainer for ``LastKV-Qwen3.5-4B`` (``8L -> 1L [L23]``).
 
-Supports 3-stage retrofit training on 1..8 GPUs via ``torchrun``:
-  - Stage 1 (``--stage adapters``): freeze backbone, warm up ``PartialRoPEDualSubspaceAdapter``
-    across the 7 consumer full-attention layers.
-  - Stage 2 (``--stage joint``): unfreeze adapters + all 8 full-attention Q/K/V/O + all 24 GDN
-    token-mixers (and optionally MLPs via ``--unfreeze-mlp``), optimizing memory-bounded
-    ``O(chunk * V)`` Deep-Chunk Top-K KL (``Full-KV Teacher -> 1-KV Student``) + CE anchor.
-  - Stage 3 (``--stage longcal``): long-context (32K-128K) & multi-turn dynamic tool-schema
-    calibration with ``--save-dir`` automatic export.
-
-All datasets are read from standard JSONL files with ``{"input_ids": [...]}`` or ``{"text": "..."}``
-(and optional ``{"pinned_spans": [[s, e], ...]}``).
+Supports full-scale multi-node ``torchrun`` training (1..64 GPUs) with:
+  - **100% Frozen Official Stock Teacher** (``--teacher-model-path``) so the Full-KV distillation
+    target never drifts across stages.
+  - **Inline FP32 Master-Weight AdamW** (``--fp32-master-opt``) eliminating BF16 mantissa underflow
+    at conservative backbone learning rates (``3e-6 .. 2.5e-5``).
+  - **Closed-Form Complex-RoPE + Real-NoPE/V Ridge-OLS Initialization** (``--ols-init``) aligning
+    every consumer layer's ``PartialRoPEDualSubspaceAdapter`` to the donor ``L23`` subspace with
+    variance-preserving Key-RMS restoration before step 1.
+  - **Donor-Aware Two-Phase Continuous Annealing** (``--two-phase-anneal``): Phase 1 anneals
+    earlier consumers (``L3..L19``) ``0 -> 1`` while holding trailing consumers (``L27, L31``) exact;
+    Phase 2 anneals trailing consumers ``0 -> 1``; Phase 3 trains pure ``1-KV``.
+  - **Per-Consumer-Layer Deep-Zone Attention-Output Alignment MSE** (``--attn-loss-weight``) +
+    memory-bounded ``O(chunk * V)`` exact ``(K+1)``-bucket Deep-Chunk Forward KL + CE anchor.
+  - **Streaming Multi-Source Long-Context Corpus**: Arrow shards (``--arrow-dir``), pre-tokenized
+    or text JSONL corpora (``--jsonl-glob`` / ``--data-jsonl``, supporting ``ids``, ``input_ids``,
+    or ``text``), and on-the-fly pure-donor cross-chunk recall synthesis (``--recall-mix-ratio``:
+    MK/MV/MQ NIAH, 4-hop Variable Tracking, and mid-turn dynamic tool-schema injection).
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -37,6 +44,72 @@ from lastkv.models.qwen3_5.retrofit_qwen3_5 import (
 )
 from lastkv.train.losses_and_opd import extract_topk_teacher_logprobs_chunked
 
+try:
+    import pyarrow.ipc as pa_ipc
+except Exception:
+    pa_ipc = None
+
+
+class FP32MasterAdamW:
+    """Zero-spike FP32 master-weight AdamW for BF16 params (eliminates BF16 update underflow)."""
+
+    def __init__(self, param_groups: List[dict], betas: Tuple[float, float] = (0.9, 0.95), eps: float = 1e-8):
+        self.betas = betas
+        self.eps = eps
+        self._step = 0
+        self.param_groups: List[dict] = [dict(g) for g in param_groups]
+        self._state: Dict[int, Dict[str, torch.Tensor]] = {}
+        self._bf16_count = sum(
+            1 for g in self.param_groups for p in g["params"] if p.dtype != torch.float32
+        )
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for g in self.param_groups:
+            for p in g["params"]:
+                if set_to_none:
+                    p.grad = None
+                elif p.grad is not None:
+                    p.grad.zero_()
+
+    @torch.no_grad()
+    def step(self) -> None:
+        self._step += 1
+        b1, b2 = self.betas
+        bc1 = 1.0 - (b1 ** self._step)
+        bc2 = 1.0 - (b2 ** self._step)
+        inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
+        for g in self.param_groups:
+            lr = float(g["lr"])
+            wd = float(g.get("weight_decay", 0.0))
+            step_size = lr / bc1
+            for p in g["params"]:
+                if p.grad is None:
+                    continue
+                loc = p.data
+                grad_f = p.grad.float()
+                p.grad = None
+                pid = id(p)
+                st = self._state.get(pid)
+                if st is None:
+                    st = {
+                        "m": torch.zeros_like(loc, dtype=torch.float32),
+                        "v": torch.zeros_like(loc, dtype=torch.float32),
+                    }
+                    if loc.dtype != torch.float32:
+                        st["master"] = loc.detach().float().clone()
+                    self._state[pid] = st
+                w = st["master"] if "master" in st else loc
+                m, v = st["m"], st["v"]
+                if wd != 0.0:
+                    w.mul_(1.0 - lr * wd)
+                m.mul_(b1).add_(grad_f, alpha=1.0 - b1)
+                v.mul_(b2).addcmul_(grad_f, grad_f, value=1.0 - b2)
+                denom = v.sqrt().mul_(inv_sqrt_bc2).add_(self.eps)
+                w.addcdiv_(m, denom, value=-step_size)
+                if "master" in st:
+                    loc.copy_(w.to(loc.dtype))
+                del grad_f, denom
+
 
 def _chunked_deep_topk_kl_and_ce(
     student_hidden: torch.Tensor,
@@ -47,8 +120,9 @@ def _chunked_deep_topk_kl_and_ce(
     *,
     chunk_size: int = 2048,
     deep_chunk_weight: float = 4.0,
-    ce_weight: float = 0.1,
+    ce_weight: float = 0.15,
     ce_chunk_tokens: int = 2048,
+    token_weights: Optional[torch.Tensor] = None,
     ignore_index: int = -100,
 ) -> Dict[str, torch.Tensor]:
     """Memory-bounded ``O(chunk * V)`` exact (K+1)-bucket Deep-Chunk Forward KL + CE loss."""
@@ -60,6 +134,8 @@ def _chunked_deep_topk_kl_and_ce(
         torch.full((B, S), float(deep_chunk_weight), device=device, dtype=torch.float32),
         torch.ones((B, S), device=device, dtype=torch.float32),
     )
+    if token_weights is not None:
+        pos_w = pos_w * token_weights.to(device=device, dtype=torch.float32)
     valid = (target_ids != ignore_index).float()
     w_flat = (pos_w * valid).reshape(-1)
     denom = w_flat.sum().clamp_min(1.0)
@@ -131,74 +207,634 @@ def _chunked_deep_topk_kl_and_ce(
     }
 
 
-def _configure_trainable_params(model: LastKVQwen3_5Model, stage: str, unfreeze_mlp: bool = False) -> Tuple[int, int]:
+def _configure_param_groups(
+    model: LastKVQwen3_5Model,
+    *,
+    stage: str,
+    unfreeze_mlp: bool = False,
+    lr: float = 1.5e-5,
+    adapter_lr_mult: float = 3.0,
+    mkmv_lr: Optional[float] = None,
+    dyn_lr: Optional[float] = None,
+    donor_write_lr: Optional[float] = None,
+    gdn_lr: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int], int, int]:
+    """Configure frozen/trainable modules with separate LRs (embed, lm_head, visual, MLPs stay frozen)."""
     for p in model.parameters():
         p.requires_grad_(False)
-    for p in model.adapters.parameters():
+
+    mkmv_params: List[torch.Tensor] = []
+    dyn_params: List[torch.Tensor] = []
+    donor_write_params: List[torch.Tensor] = []
+    full_attn_params: List[torch.Tensor] = []
+    gdn_params: List[torch.Tensor] = []
+    mlp_params: List[torch.Tensor] = []
+
+    for n, p in model.adapters.named_parameters():
         p.requires_grad_(True)
+        if "dynq_" in n or "dyno_" in n:
+            dyn_params.append(p)
+        else:
+            mkmv_params.append(p)
 
     if stage in ("joint", "longcal"):
         for l_idx, layer in enumerate(model.text_model.layers):
             if model.layer_types[l_idx] == "full_attention":
-                for p in layer.self_attn.parameters():
+                for sn, p in layer.self_attn.named_parameters():
                     p.requires_grad_(True)
+                    if (
+                        donor_write_lr is not None
+                        and l_idx in model.donor_set
+                        and any(k in sn for k in ("k_proj", "v_proj", "k_norm"))
+                    ):
+                        donor_write_params.append(p)
+                    else:
+                        full_attn_params.append(p)
             else:
                 for p in layer.linear_attn.parameters():
                     p.requires_grad_(True)
+                    gdn_params.append(p)
             if unfreeze_mlp and hasattr(layer, "mlp"):
                 for p in layer.mlp.parameters():
                     p.requires_grad_(True)
+                    mlp_params.append(p)
 
-    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    # Explicitly assert visual tower, embed_tokens, and lm_head remain 100% frozen
+    for n, p in model.named_parameters():
+        if p.requires_grad and (".visual." in n or "embed_tokens" in n or "lm_head" in n):
+            raise AssertionError(f"Frozen module leaked requires_grad=True: {n}")
+
+    eff_mkmv_lr = float(mkmv_lr) if mkmv_lr is not None else float(lr * (adapter_lr_mult if stage != "adapters" else 1.0))
+    eff_dyn_lr = float(dyn_lr) if dyn_lr is not None else eff_mkmv_lr * 0.5
+    eff_dw_lr = float(donor_write_lr) if donor_write_lr is not None else float(lr)
+    eff_gdn_lr = float(gdn_lr) if gdn_lr is not None else float(lr)
+
+    groups: List[Dict[str, Any]] = []
+    if mkmv_params:
+        groups.append({"params": mkmv_params, "lr": eff_mkmv_lr, "weight_decay": 0.01, "name": "mkmv"})
+    if dyn_params:
+        groups.append({"params": dyn_params, "lr": eff_dyn_lr, "weight_decay": 0.01, "name": "dyn_adapter"})
+    if donor_write_params:
+        groups.append({"params": donor_write_params, "lr": eff_dw_lr, "weight_decay": 0.01, "name": "donor_write_bus"})
+    if full_attn_params:
+        groups.append({"params": full_attn_params, "lr": float(lr), "weight_decay": 0.01, "name": "full_attn"})
+    if gdn_params:
+        groups.append({"params": gdn_params, "lr": eff_gdn_lr, "weight_decay": 0.01, "name": "gdn_attn"})
+    if mlp_params:
+        groups.append({"params": mlp_params, "lr": float(lr) * 0.25, "weight_decay": 0.01, "name": "mlp"})
+
+    counts = {g["name"]: sum(p.numel() for p in g["params"]) for g in groups}
+    n_train = sum(counts.values())
     n_total = sum(p.numel() for p in model.parameters())
-    return n_train, n_total
+    return groups, counts, n_train, n_total
 
 
-def _load_sequences(data_path: str, tokenizer: Any, seq_len: int, max_samples: int = 0) -> List[List[int]]:
-    seqs: List[List[int]] = []
-    with open(data_path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
+class MultiSourceLongDataStreamer:
+    """Streams real Arrow shards + pre-tokenized/text JSONL trajectories + pure-donor recall synthesis."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        *,
+        seq_len: int,
+        seed: int,
+        arrow_dir: str = "",
+        jsonl_glob: str = "",
+        data_jsonl: str = "",
+        eos_id: int = 248044,
+    ) -> None:
+        self.tok = tokenizer
+        self.seq_len = int(seq_len)
+        self.rng = random.Random(seed)
+        self.eos_id = int(eos_id)
+        self.arrow_files: List[str] = sorted(glob.glob(os.path.join(arrow_dir, "*.arrow"))) if arrow_dir else []
+
+        jsonl_files: List[str] = []
+        if jsonl_glob:
+            for pat in jsonl_glob.split(","):
+                pat = pat.strip()
+                if pat:
+                    jsonl_files.extend(sorted(glob.glob(pat)))
+        if data_jsonl and os.path.isfile(data_jsonl):
+            jsonl_files.append(data_jsonl)
+        self.jsonl_files = sorted(set(jsonl_files))
+
+        # Index byte offsets of JSONL lines so multi-GB JSONLs take <20 MB RAM and stream O(1)!
+        self._jsonl_index: List[Tuple[str, int]] = []
+        for fp in self.jsonl_files:
+            with open(fp, "rb") as fh:
+                while True:
+                    off = fh.tell()
+                    raw = fh.readline()
+                    if not raw:
+                        break
+                    if raw.strip():
+                        self._jsonl_index.append((fp, off))
+
+        self._general_buf: List[int] = []
+        self._im_start_id = self._safe_tok_id("<|im_start|>", 248045)
+        self._im_end_id = self._safe_tok_id("<|im_end|>", 248046)
+        asst_ids = self.tok.encode("assistant", add_special_tokens=False)
+        self._asst_id = int(asst_ids[0]) if asst_ids else 77091
+
+    def _safe_tok_id(self, tok_str: str, fallback: int) -> int:
+        try:
+            tid = self.tok.convert_tokens_to_ids(tok_str)
+            if isinstance(tid, int) and tid >= 0:
+                return tid
+        except Exception:
+            pass
+        return fallback
+
+    def _read_arrow_text(self) -> str:
+        if not self.arrow_files or pa_ipc is None:
+            return ""
+        for _ in range(10):
+            f = self.rng.choice(self.arrow_files)
+            try:
+                with pa_ipc.open_stream(f) as reader:
+                    batches = list(reader)
+                if not batches:
+                    continue
+                b = self.rng.choice(batches)
+                col = "text" if "text" in b.schema.names else b.schema.names[0]
+                s = str(b.column(col)[self.rng.randrange(b.num_rows)].as_py() or "")
+                if len(s) > 1500:
+                    return s
+            except Exception:
+                try:
+                    with pa_ipc.open_file(f) as reader:
+                        b = reader.get_batch(self.rng.randrange(reader.num_record_batches))
+                    col = "text" if "text" in b.schema.names else b.schema.names[0]
+                    s = str(b.column(col)[self.rng.randrange(b.num_rows)].as_py() or "")
+                    if len(s) > 1500:
+                        return s
+                except Exception:
+                    continue
+        return ""
+
+    def _read_jsonl_ids(self) -> List[int]:
+        if not self._jsonl_index:
+            return []
+        for _ in range(12):
+            fp, off = self.rng.choice(self._jsonl_index)
+            try:
+                with open(fp, "rb") as fh:
+                    fh.seek(off)
+                    obj = json.loads(fh.readline().decode("utf-8", errors="ignore"))
+                if "ids" in obj and isinstance(obj["ids"], list):
+                    ids = [int(x) for x in obj["ids"]]
+                elif "input_ids" in obj and isinstance(obj["input_ids"], list):
+                    ids = [int(x) for x in obj["input_ids"]]
+                elif "text" in obj and isinstance(obj["text"], str):
+                    ids = self.tok.encode(obj["text"], add_special_tokens=False)
+                else:
+                    continue
+                if len(ids) >= 512:
+                    return ids
+            except Exception:
                 continue
-            obj = json.loads(line)
-            if "input_ids" in obj:
-                ids = [int(x) for x in obj["input_ids"]]
-            elif "text" in obj:
-                ids = tokenizer.encode(obj["text"], add_special_tokens=False)
-            else:
-                continue
-            if len(ids) >= seq_len:
-                seqs.append(ids[:seq_len])
-            elif len(ids) >= seq_len // 2:
-                # Tile/pad cleanly only if needed
-                seqs.append(ids)
-            if max_samples > 0 and len(seqs) >= max_samples:
-                break
-    return seqs
+        return []
+
+    def _fill_general_ids(self, target_len: int) -> List[int]:
+        out: List[int] = []
+        while len(out) < target_len:
+            if len(self._general_buf) < target_len:
+                txt = self._read_arrow_text()
+                if txt:
+                    ids = self.tok.encode(txt[: target_len * 8], add_special_tokens=False)
+                    if len(ids) > target_len:
+                        max_off = len(ids) - target_len
+                        off = max_off if self.rng.random() < 0.35 else self.rng.randint(0, max_off)
+                        ids = ids[off : off + target_len]
+                    self._general_buf.extend(ids)
+                    self._general_buf.append(self.eos_id)
+                else:
+                    ids = self._read_jsonl_ids()
+                    if not ids:
+                        raise RuntimeError("No readable training records in --arrow-dir / --jsonl-glob / --data-jsonl")
+                    self._general_buf.extend(ids)
+                    self._general_buf.append(self.eos_id)
+            take = min(target_len - len(out), len(self._general_buf))
+            out.extend(self._general_buf[:take])
+            del self._general_buf[:take]
+        return out[:target_len]
+
+    def _assistant_token_weights(self, ids: List[int], ctx_weight: float) -> List[float]:
+        """Weight assistant tokens 1.0 and tool/user/stdout context tokens ``ctx_weight``."""
+        n = len(ids)
+        w = [float(ctx_weight)] * n
+        in_asst = False
+        i = 0
+        while i < n:
+            if ids[i] == self._im_start_id:
+                in_asst = (i + 1 < n and ids[i + 1] == self._asst_id)
+            if in_asst:
+                w[i] = 1.0
+            if ids[i] == self._im_end_id:
+                in_asst = False
+            i += 1
+        # Target at t+1 determines weight for logit at t
+        w_next = w[1:]
+        if sum(1 for x in w_next if x > 0.5) < 64:
+            return [1.0] * (n - 1)
+        return w_next
+
+    def _sample_pure_donor_recall(
+        self,
+        sink_tokens: int,
+        chunk_size: int,
+        recall_weight: float,
+    ) -> Tuple[List[int], List[float], str]:
+        """Synthesize pure-donor cross-chunk recall: (1) MK/MV/MQ NIAH, (2) 4-hop VT, (3) Dynamic Tool Schema."""
+        L = self.seq_len
+        base_ids = self._fill_general_ids(L)
+        lo = sink_tokens + 64
+        hi = max(lo + 512, L - chunk_size - 384)
+        mode = self.rng.random()
+
+        if mode < 0.45:
+            # Mode A: Multi-Key / Multi-Value / Multi-Query NIAH across uniform donor depths
+            n_needles = self.rng.randint(4, 10)
+            span = max(64, (hi - lo) // n_needles)
+            needles: List[Tuple[str, str, str]] = []
+            for ni in range(n_needles):
+                tag = f"RECORD_{self.rng.choice(['ALPHA','BETA','GAMMA','DELTA','THETA','OMEGA','NOVA','APEX'])}_{self.rng.randint(100,999)}"
+                val = f"{self.rng.randint(100000, 999999)}-{self.rng.choice(['KX','MZ','QR','VT','PL'])}{self.rng.randint(10,99)}"
+                snip = f"\n[ARCHIVE NOTE] The verified secret code for {tag} is {val}.\n"
+                needles.append((tag, val, snip))
+            ask_order = list(needles)
+            self.rng.shuffle(ask_order)
+            ask_order = ask_order[: self.rng.randint(3, min(6, n_needles))]
+            q_str = (
+                "\n<|im_start|>user\nWithout re-reading, list the exact verbatim verified secret codes recorded earlier for "
+                + ", ".join(t for t, _, _ in ask_order)
+                + " (one per line as `key=value`).<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+            )
+            a_str = "\n".join(f"{t}={v}" for t, v, _ in ask_order) + "<|im_end|>\n"
+            q_ids = self.tok.encode(q_str, add_special_tokens=False)
+            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            tail = q_ids + a_ids
+            seq = list(base_ids[: max(L - len(tail), 1)])
+            for ni, (_, _, snip) in enumerate(needles):
+                ins = self.tok.encode(snip, add_special_tokens=False)
+                pos = min(lo + ni * span + self.rng.randint(0, max(span // 2, 1)), len(seq) - len(ins) - 1)
+                if pos > 0:
+                    seq[pos : pos + len(ins)] = ins
+            tag_name = "RCL-NIAH"
+        elif mode < 0.80:
+            # Mode B: 4-Hop Variable Tracking (VT 4-hop) across 4 separated donor chunks
+            val = str(self.rng.randint(10000, 99999))
+            var_names = [
+                f"{self.rng.choice(['VAR','NODE','REG','SLOT','KEY'])}_{chr(65 + i)}{self.rng.randint(10, 99)}"
+                for i in range(5)
+            ]
+            # Distractor chain with a different value
+            dval = str(self.rng.randint(10000, 99999))
+            dvars = [f"AUX_{chr(75 + i)}{self.rng.randint(10, 99)}" for i in range(3)]
+            events = [
+                f"\nAssign {var_names[0]} = {val}.\n",
+                f"\nAssign {dvars[0]} = {dval}.\n",
+                f"\nAssign {var_names[1]} = {var_names[0]}.\n",
+                f"\nAssign {var_names[2]} = {var_names[1]}.\n",
+                f"\nAssign {dvars[1]} = {dvars[0]}.\n",
+                f"\nAssign {var_names[3]} = {var_names[2]}.\n",
+                f"\nAssign {var_names[4]} = {var_names[3]}.\n",
+            ]
+            span = max(64, (hi - lo) // len(events))
+            q_str = (
+                f"\n<|im_start|>user\nFind all variables assigned the value {val} through the chain of assignments above, "
+                f"and state the final value of {var_names[4]}.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+            )
+            a_str = f"Variables with value {val}: " + ", ".join(var_names) + f". Final value of {var_names[4]} is {val}.<|im_end|>\n"
+            q_ids = self.tok.encode(q_str, add_special_tokens=False)
+            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            tail = q_ids + a_ids
+            seq = list(base_ids[: max(L - len(tail), 1)])
+            for ei, snip in enumerate(events):
+                ins = self.tok.encode(snip, add_special_tokens=False)
+                pos = min(lo + ei * span + self.rng.randint(0, max(span // 3, 1)), len(seq) - len(ins) - 1)
+                if pos > 0:
+                    seq[pos : pos + len(ins)] = ins
+            tag_name = "RCL-VT4"
+        else:
+            # Mode C: Mid-turn Dynamic Tool-Schema Injection (R01 BFCL multi-turn tool recall)
+            t_name = f"dispatch_{self.rng.choice(['ledger','inventory','telemetry','audit','shipping'])}_{self.rng.randint(10,99)}"
+            arg1 = self.rng.choice(["account_id", "batch_code", "cluster_key", "invoice_ref"])
+            arg2 = self.rng.choice(["priority", "region", "mode"])
+            v1 = f"ID-{self.rng.randint(1000,9999)}"
+            v2 = self.rng.choice(["high", "eu-west", "strict", "fast"])
+            schema_snip = (
+                f"\n<|im_start|>user\nNew tool unlocked mid-session:\n<tools>\n"
+                + json.dumps(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t_name,
+                            "description": f"Execute {t_name} with {arg1} and {arg2}.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {arg1: {"type": "string"}, arg2: {"type": "string"}},
+                                "required": [arg1, arg2],
+                            },
+                        },
+                    }
+                )
+                + "\n</tools>\nPlease acknowledge and continue.<|im_end|>\n<|im_start|>assistant\nAcknowledged.<|im_end|>\n"
+            )
+            q_str = (
+                f"\n<|im_start|>user\nNow invoke the newly unlocked tool `{t_name}` with {arg1}={v1} and {arg2}={v2}.<|im_end|>\n"
+                f"<|im_start|>assistant\n<think>\n</think>\n"
+            )
+            a_str = f"<tool_call>\n{json.dumps({'name': t_name, 'arguments': {arg1: v1, arg2: v2}})}\n</tool_call><|im_end|>\n"
+            q_ids = self.tok.encode(q_str, add_special_tokens=False)
+            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            tail = q_ids + a_ids
+            seq = list(base_ids[: max(L - len(tail), 1)])
+            ins = self.tok.encode(schema_snip, add_special_tokens=False)
+            pos = self.rng.randint(lo, max(lo + 1, min(hi, len(seq) - len(ins) - 1)))
+            if pos > 0 and pos + len(ins) < len(seq):
+                seq[pos : pos + len(ins)] = ins
+            tag_name = "RCL-TOOL"
+
+        seq = (seq + tail)[:L]
+        if len(seq) < L:
+            seq.extend([self.eos_id] * (L - len(seq)))
+        w = [0.15] * (L - 1)
+        ans_start = max(len(seq) - len(a_ids) - 1, 0)
+        for idx in range(ans_start, L - 1):
+            w[idx] = float(recall_weight)
+        return seq, w, tag_name
+
+    def sample(
+        self,
+        *,
+        device: torch.device,
+        sink_tokens: int,
+        chunk_size: int,
+        recall_mix_ratio: float = 0.25,
+        recall_weight: float = 6.0,
+        agentic_ratio: float = 0.40,
+        ctx_weight: float = 0.15,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], str]:
+        if recall_mix_ratio > 0.0 and self.rng.random() < recall_mix_ratio:
+            seq, w, tag = self._sample_pure_donor_recall(sink_tokens, chunk_size, recall_weight)
+            return (
+                torch.tensor([seq], dtype=torch.long, device=device),
+                torch.tensor([w], dtype=torch.float32, device=device),
+                tag,
+            )
+
+        has_arrow = bool(self.arrow_files and pa_ipc is not None)
+        has_jsonl = bool(self._jsonl_index)
+        use_jsonl = has_jsonl and ((not has_arrow) or (self.rng.random() < agentic_ratio))
+
+        if use_jsonl:
+            seq: List[int] = []
+            while len(seq) < self.seq_len:
+                ids = self._read_jsonl_ids()
+                if not ids:
+                    break
+                if len(ids) > self.seq_len:
+                    max_off = len(ids) - self.seq_len
+                    off = max_off if self.rng.random() < 0.45 else self.rng.randint(0, max_off)
+                    ids = ids[off : off + self.seq_len]
+                seq.extend(ids)
+                seq.append(self.eos_id)
+            if len(seq) < self.seq_len:
+                seq.extend(self._fill_general_ids(self.seq_len - len(seq)))
+            seq = seq[: self.seq_len]
+            w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
+            return (
+                torch.tensor([seq], dtype=torch.long, device=device),
+                torch.tensor([w], dtype=torch.float32, device=device),
+                "AGT",
+            )
+
+        seq = self._fill_general_ids(self.seq_len)
+        return torch.tensor([seq], dtype=torch.long, device=device), None, "GEN"
+
+
+@torch.no_grad()
+def _run_ols_init(
+    student: LastKVQwen3_5Model,
+    teacher: LastKVQwen3_5Model,
+    streamer: MultiSourceLongDataStreamer,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    *,
+    n_seqs: int = 4,
+    ols_seq_len: int = 4096,
+    ridge: float = 5e-2,
+) -> None:
+    """Closed-form Complex-RoPE + Real-NoPE/V Ridge-OLS alignment of consumer adapters to donor L23."""
+    consumers = sorted(student.consumer_to_donor.keys())
+    if not consumers or not student.adapters:
+        return
+    need_layers = set(consumers) | set(student.donor_layers)
+
+    if rank == 0:
+        cap_k_chunks: Dict[int, List[torch.Tensor]] = {li: [] for li in need_layers}
+        cap_v_chunks: Dict[int, List[torch.Tensor]] = {li: [] for li in need_layers}
+        hooks = []
+        for li in sorted(need_layers):
+            a_mod = teacher.text_model.layers[li].self_attn
+
+            def _mk_khk(l_id: int):
+                def _hk(_m, _inp, out):
+                    # out: [B, S, H_kv, D] (post-k_norm, pre-RoPE!)
+                    cap_k_chunks[l_id].append(out.detach().reshape(-1, student.num_kv_heads, student.head_dim))
+                return _hk
+
+            def _mk_vhk(l_id: int):
+                def _hk(_m, _inp, out):
+                    # out: [B, S, H_kv * D]
+                    cap_v_chunks[l_id].append(out.detach().reshape(-1, student.num_kv_heads, student.head_dim))
+                return _hk
+
+            hooks.append(a_mod.k_norm.register_forward_hook(_mk_khk(li)))
+            hooks.append(a_mod.v_proj.register_forward_hook(_mk_vhk(li)))
+
+        teacher.eval()
+        for _ in range(n_seqs):
+            ids = streamer._fill_general_ids(ols_seq_len)
+            x = torch.tensor([ids], dtype=torch.long, device=device)
+            teacher.forward_hidden(x, force_full_kv=True)
+
+        for hk in hooks:
+            hk.remove()
+
+        cap_k = {li: torch.cat(v, dim=0) for li, v in cap_k_chunks.items() if v}  # [N, H_kv, D]
+        cap_v = {li: torch.cat(v, dim=0) for li, v in cap_v_chunks.items() if v}  # [N, H_kv, D]
+        rot_d = student.rotary_dim
+        half_r = rot_d // 2
+        nope_d = student.head_dim - rot_d
+        n_h = student.num_kv_heads
+        head_d = student.head_dim
+
+        print(f"[LastKV-OLS] Solved on N={next(iter(cap_k.values())).shape[0]} tokens (ridge={ridge})", flush=True)
+        for c in consumers:
+            d = student.consumer_to_donor[c]
+            ad = student.adapters[str(c)]
+            kc, kd = cap_k[c].float(), cap_k[d].float()
+            vc, vd = cap_v[c].float(), cap_v[d].float()
+
+            # 1) Complex Ridge-OLS on RoPE slice [0:rot_d] shrinking toward 1+0i
+            # project_query uses z_r = conj(w) * z_q => Re(z_r * conj(z_d)) = Re(z_q * conj(w * z_d))
+            # so we fit w * z_d ≈ z_c per (KV head h, freq m)
+            r2_rope = 0.0
+            g_rope_mean = 1.0
+            if half_r > 0 and ad.mk_rope_a is not None and ad.mk_rope_b is not None:
+                zc = torch.complex(kc[:, :, :half_r], kc[:, :, half_r:rot_d])  # [N, H_kv, half_r]
+                zd = torch.complex(kd[:, :, :half_r], kd[:, :, half_r:rot_d])
+                num = (zd.conj() * zc).sum(dim=0)
+                den = (zd.abs().pow(2)).sum(dim=0) + ridge
+                w_c = num / den  # [H_kv, half_r]
+                zhat = zd * w_c.unsqueeze(0)
+                r2_rope = 1.0 - (zc - zhat).abs().pow(2).sum().item() / (zc.abs().pow(2).sum().item() + 1e-8)
+                rms_c = zc.abs().pow(2).mean(dim=(0, 2)).sqrt()
+                rms_p = zhat.abs().pow(2).mean(dim=(0, 2)).sqrt()
+                g_r = (rms_c / rms_p.clamp_min(1e-6)).clamp(1.0, 1.8)
+                w_scaled = w_c * g_r.unsqueeze(-1)
+                ad.mk_rope_a.copy_(w_scaled.real.to(ad.mk_rope_a.dtype))
+                ad.mk_rope_b.copy_(w_scaled.imag.to(ad.mk_rope_b.dtype))
+                g_rope_mean = float(g_r.mean().item())
+
+            # 2) Real Ridge-OLS on NoPE slice [rot_d:head_d] per KV head h:
+            # project_query computes q_n @ mk_nope.T => k_d_n @ mk_nope ≈ k_c_n
+            r2_nope = 0.0
+            g_nope_mean = 1.0
+            if nope_d > 0 and ad.mk_nope is not None:
+                eye_n = torch.eye(nope_d, device=device, dtype=torch.float32)
+                r2s, gs = [], []
+                for h_i in range(n_h):
+                    X = kd[:, h_i, rot_d:]  # [N, nope_d]
+                    Y = kc[:, h_i, rot_d:]
+                    W = torch.linalg.solve(X.T @ X + ridge * eye_n, X.T @ Y)
+                    P = X @ W
+                    r2 = 1.0 - (Y - P).pow(2).sum().item() / ((Y - Y.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
+                    g = float((Y.pow(2).mean().sqrt() / P.pow(2).mean().sqrt().clamp_min(1e-6)).clamp(1.0, 1.8).item())
+                    ad.mk_nope[h_i].copy_((W * g).to(ad.mk_nope.dtype))
+                    r2s.append(r2)
+                    gs.append(g)
+                r2_nope = sum(r2s) / len(r2s)
+                g_nope_mean = sum(gs) / len(gs)
+
+            # 3) Real Ridge-OLS on V per KV head h:
+            # project_donor_output computes O_don @ mv = P @ (V_don @ mv) => V_don @ mv ≈ V_cons
+            eye_v = torch.eye(head_d, device=device, dtype=torch.float32)
+            r2_vs = []
+            for h_i in range(n_h):
+                X = vd[:, h_i, :]
+                Y = vc[:, h_i, :]
+                W = torch.linalg.solve(X.T @ X + ridge * eye_v, X.T @ Y)
+                P = X @ W
+                r2 = 1.0 - (Y - P).pow(2).sum().item() / ((Y - Y.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
+                ad.mv[h_i].copy_(W.to(ad.mv.dtype))
+                r2_vs.append(r2)
+            r2_v = sum(r2_vs) / len(r2_vs)
+            print(
+                f"[LastKV-OLS] L{c:2d} <- L{d:2d}: RoPE_R2={r2_rope:.3f}(g={g_rope_mean:.2f}x) "
+                f"NoPE_R2={r2_nope:.3f}(g={g_nope_mean:.2f}x) V_R2={r2_v:.3f}",
+                flush=True,
+            )
+        del cap_k, cap_v
+        torch.cuda.empty_cache()
+
+    if world_size > 1:
+        for p in student.adapters.parameters():
+            dist.broadcast(p.data, src=0)
+        dist.barrier()
+
+
+@torch.no_grad()
+def _run_heldout_eval(
+    student: LastKVQwen3_5Model,
+    teacher: LastKVQwen3_5Model,
+    eval_ids: torch.Tensor,
+    step: int,
+    rank: int,
+) -> Tuple[float, float, float]:
+    """Compute deep-zone (pos >= 4096) Teacher-Student KL, dCE, and top-1 agreement %."""
+    kl = dce = top1 = -1.0
+    if rank == 0:
+        student.eval()
+        teacher.eval()
+        t_h = teacher.forward_hidden(eval_ids, force_full_kv=True)
+        s_h = student.forward_hidden(eval_ids, force_full_kv=False)
+        lm_w = teacher.lm_head.weight
+        start = min(4096, eval_ids.size(1) // 2)
+        L = eval_ids.size(1) - 1 - start
+        kl_s = dce_s = t1_s = 0.0
+        for s in range(start, eval_ids.size(1) - 1, 2048):
+            e = min(s + 2048, eval_ids.size(1) - 1)
+            tl = F.linear(t_h[0, s:e], lm_w).float()
+            sl = F.linear(s_h[0, s:e], lm_w).float()
+            tgt = eval_ids[0, s + 1 : e + 1]
+            t_lp = F.log_softmax(tl, dim=-1)
+            s_lp = F.log_softmax(sl, dim=-1)
+            kl_s += float((t_lp.exp() * (t_lp - s_lp)).sum(dim=-1).sum().item())
+            dce_s += float((F.nll_loss(s_lp, tgt, reduction="sum") - F.nll_loss(t_lp, tgt, reduction="sum")).item())
+            t1_s += float((tl.argmax(-1) == sl.argmax(-1)).float().sum().item())
+        kl = kl_s / max(L, 1)
+        dce = dce_s / max(L, 1)
+        top1 = t1_s / max(L, 1) * 100.0
+        peak = torch.cuda.max_memory_allocated(eval_ids.device) / 1e9 if torch.cuda.is_available() else 0.0
+        print(
+            f"\n=== [EVAL step {step:4d}] heldout[{start}..{eval_ids.size(1)}]: "
+            f"KL={kl:.4f} dCE={dce:+.4f} top1={top1:.2f}% peak={peak:.1f}GB ===\n",
+            flush=True,
+        )
+        del t_h, s_h
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if dist.is_initialized():
+        dist.barrier()
+    return kl, dce, top1
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train LastKV-Qwen3.5-4B (8L -> 1L [L23]) via Deep-Chunk Top-K KL")
+    ap = argparse.ArgumentParser(description="Train LastKV-Qwen3.5-4B (8L -> 1L [L23]) with Frozen Teacher")
     ap.add_argument("--model-path", type=str, required=True, help="Base Qwen3.5 or prior LastKV checkpoint path")
+    ap.add_argument("--teacher-model-path", type=str, default="", help="Frozen Official Stock teacher path (defaults to --model-path)")
     ap.add_argument("--resume-lastkv", action="store_true", help="Load prior LastKV adapters from --model-path")
-    ap.add_argument("--data-jsonl", type=str, required=True, help="JSONL training data (input_ids or text)")
+    ap.add_argument("--data-jsonl", type=str, default="", help="Single JSONL training data (ids, input_ids, or text)")
+    ap.add_argument("--jsonl-glob", type=str, default="", help="Comma-separated JSONL globs for multi-domain long trajectories")
+    ap.add_argument("--arrow-dir", type=str, default="", help="Directory of *.arrow shards for general long-text streaming")
+    ap.add_argument("--eval-text-file", type=str, default="", help="Optional held-out long text file for periodic KL eval")
+    ap.add_argument("--eval-every", type=int, default=40)
     ap.add_argument("--save-dir", type=str, required=True, help="Output checkpoint directory")
-    ap.add_argument("--stage", type=str, default="adapters", choices=("adapters", "joint", "longcal"))
+    ap.add_argument("--save-every", type=int, default=0)
+    ap.add_argument("--stage", type=str, default="joint", choices=("adapters", "joint", "longcal"))
     ap.add_argument("--unfreeze-mlp", action="store_true")
     ap.add_argument("--donor-layer", type=int, default=23)
     ap.add_argument("--chunk-size", type=int, default=2048)
     ap.add_argument("--sink-tokens", type=int, default=256)
     ap.add_argument("--dyn-rank", type=int, default=64)
-    ap.add_argument("--seq-len", type=int, default=16384)
-    ap.add_argument("--steps", type=int, default=120)
-    ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--seq-len", type=int, default=32768)
+    ap.add_argument("--steps", type=int, default=240)
+    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--adapter-lr-mult", type=float, default=3.0)
-    ap.add_argument("--warmup-steps", type=int, default=10)
+    ap.add_argument("--mkmv-lr", type=float, default=None)
+    ap.add_argument("--dyn-lr", type=float, default=None)
+    ap.add_argument("--donor-write-lr", type=float, default=None)
+    ap.add_argument("--gdn-lr", type=float, default=None)
+    ap.add_argument("--fp32-master-opt", action="store_true")
+    ap.add_argument("--ols-init", action="store_true")
+    ap.add_argument("--two-phase-anneal", action="store_true")
+    ap.add_argument("--phase1-steps", type=int, default=60)
+    ap.add_argument("--phase2-steps", type=int, default=60)
+    ap.add_argument("--warmup-steps", type=int, default=15)
     ap.add_argument("--top-k", type=int, default=64)
     ap.add_argument("--deep-chunk-weight", type=float, default=4.0)
-    ap.add_argument("--ce-weight", type=float, default=0.1)
+    ap.add_argument("--attn-loss-weight", type=float, default=1.0)
+    ap.add_argument("--ce-weight", type=float, default=0.15)
+    ap.add_argument("--recall-mix-ratio", type=float, default=0.25)
+    ap.add_argument("--recall-weight", type=float, default=6.0)
+    ap.add_argument("--agentic-ratio", type=float, default=0.40)
+    ap.add_argument("--ctx-weight", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=5)
     args = ap.parse_args()
@@ -216,13 +852,35 @@ def main() -> None:
 
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    teacher_path = args.teacher_model_path or args.model_path
+    if args.resume_lastkv and not args.teacher_model_path and rank == 0:
+        print("[WARN] --resume-lastkv without --teacher-model-path: teacher will initialize from resumed weights!", flush=True)
+
+    tokenizer = AutoTokenizer.from_pretrained(teacher_path)
+
+    # 1. Load 100% Frozen Official Stock Teacher (~9.1 GB BF16)
+    t_base = Qwen3_5ForConditionalGeneration.from_pretrained(teacher_path, dtype=torch.bfloat16).to(device)
+    t_rcfg = LastKVQwen3_5Config(
+        donor_layers=(args.donor_layer,),
+        chunk_size=args.chunk_size,
+        sink_tokens=args.sink_tokens,
+        dyn_rank=0,
+        gated_dyn=False,
+        use_dual_subspace=False,
+        gradient_checkpointing=False,
+    )
+    teacher = retrofit_qwen3_5(t_base, t_rcfg)
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    teacher.eval()
+
+    # 2. Load Student
     if args.resume_lastkv:
         model = load_lastkv_qwen3_5(args.model_path, device=device, dtype=torch.bfloat16)
         model.retrofit_config.gradient_checkpointing = True
     else:
-        base = Qwen3_5ForConditionalGeneration.from_pretrained(args.model_path, dtype=torch.bfloat16).to(device)
-        rcfg = LastKVQwen3_5Config(
+        s_base = Qwen3_5ForConditionalGeneration.from_pretrained(args.model_path, dtype=torch.bfloat16).to(device)
+        s_rcfg = LastKVQwen3_5Config(
             donor_layers=(args.donor_layer,),
             chunk_size=args.chunk_size,
             sink_tokens=args.sink_tokens,
@@ -230,70 +888,133 @@ def main() -> None:
             gated_dyn=True,
             gradient_checkpointing=True,
         )
-        model = retrofit_qwen3_5(base, rcfg)
+        model = retrofit_qwen3_5(s_base, s_rcfg)
 
-    n_train, n_total = _configure_trainable_params(model, args.stage, unfreeze_mlp=args.unfreeze_mlp)
+    param_groups, counts, n_train, n_total = _configure_param_groups(
+        model,
+        stage=args.stage,
+        unfreeze_mlp=args.unfreeze_mlp,
+        lr=args.lr,
+        adapter_lr_mult=args.adapter_lr_mult,
+        mkmv_lr=args.mkmv_lr,
+        dyn_lr=args.dyn_lr,
+        donor_write_lr=args.donor_write_lr,
+        gdn_lr=args.gdn_lr,
+    )
+
+    streamer = MultiSourceLongDataStreamer(
+        tokenizer,
+        seq_len=args.seq_len,
+        seed=args.seed + rank * 1009,
+        arrow_dir=args.arrow_dir,
+        jsonl_glob=args.jsonl_glob,
+        data_jsonl=args.data_jsonl,
+        eos_id=int(getattr(tokenizer, "eos_token_id", 248044) or 248044),
+    )
+
     if rank == 0:
         rep = model.cache_memory_report(1, 131072, dtype=torch.bfloat16)
         print(
-            f"[LastKV-Qwen3.5] stage={args.stage} trainable={n_train/1e6:.2f}M/{n_total/1e6:.1f}M "
-            f"donor={model.donor_layers} seq_len={args.seq_len} "
-            f"128K_KV={rep['lastkv_bytes']/1024**2:.1f}MiB vs {rep['fullkv_bytes']/1024**2:.1f}MiB "
-            f"({rep['kv_compression_ratio']:.2f}x)",
+            f"[LastKV-Qwen3.5] world={world_size} stage={args.stage} trainable={n_train/1e6:.2f}M/{n_total/1e6:.1f}M "
+            f"groups={ {k: round(v/1e6, 2) for k, v in counts.items()} } donor={model.donor_layers} seq_len={args.seq_len} "
+            f"128K_KV={rep['lastkv_bytes']/1024**2:.1f}MiB vs {rep['fullkv_bytes']/1024**2:.1f}MiB ({rep['kv_compression_ratio']:.2f}x)",
+            flush=True,
+        )
+        print(
+            f"[LastKV-Data] arrow_shards={len(streamer.arrow_files)} jsonl_records={len(streamer._jsonl_index)} "
+            f"recall_mix={args.recall_mix_ratio:.2f} teacher={teacher_path}",
             flush=True,
         )
 
-    seqs = _load_sequences(args.data_jsonl, tokenizer, args.seq_len)
-    if not seqs:
-        raise RuntimeError(f"No sequences >= {args.seq_len // 2} tokens found in {args.data_jsonl}")
-    if rank == 0:
-        print(f"[LastKV-Qwen3.5] loaded {len(seqs)} sequences from {args.data_jsonl}", flush=True)
+    # 3. Closed-Form Complex-RoPE + Real-NoPE/V Ridge-OLS Initialization (before DDP wrap!)
+    if args.ols_init and not args.resume_lastkv:
+        _run_ols_init(model, teacher, streamer, device, rank, world_size)
 
-    adapter_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("adapters.")]
-    backbone_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("adapters.")]
-    param_groups = []
-    if adapter_params:
-        param_groups.append({"params": adapter_params, "lr": args.lr * (args.adapter_lr_mult if backbone_params else 1.0)})
-    if backbone_params:
-        param_groups.append({"params": backbone_params, "lr": args.lr})
-    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.01)
+    eval_ids: Optional[torch.Tensor] = None
+    if args.eval_text_file and os.path.isfile(args.eval_text_file):
+        ev_txt = open(args.eval_text_file, "r", encoding="utf-8", errors="ignore").read()
+        ev_toks = tokenizer.encode(ev_txt, add_special_tokens=False)[:16384]
+        if len(ev_toks) >= 8192:
+            eval_ids = torch.tensor([ev_toks], dtype=torch.long, device=device)
+
+    if eval_ids is not None:
+        _run_heldout_eval(model, teacher, eval_ids, 0, rank)
+
+    base_lrs = [float(g["lr"]) for g in param_groups]
+    if args.fp32_master_opt:
+        optimizer: Any = FP32MasterAdamW(param_groups, betas=(0.9, 0.95))
+        if rank == 0:
+            print(f"[LastKV-Opt] FP32MasterAdamW ENABLED ({optimizer._bf16_count} BF16 tensors with FP32 masters)", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.01)
 
     train_mod: nn.Module = model
     if world_size > 1:
         train_mod = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
 
-    def _lr_mult(step: int) -> float:
-        if step < args.warmup_steps:
-            return float(step + 1) / float(max(1, args.warmup_steps))
-        prog = float(step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
+    all_consumers = sorted(model.consumer_to_donor.keys())
+    max_donor = max(model.donor_layers)
+    lower_consumers = [c for c in all_consumers if c < max_donor]
+    upper_consumers = [c for c in all_consumers if c > max_donor]
+    if args.two_phase_anneal and rank == 0:
+        print(
+            f"[LastKV-Anneal] Two-Phase Continuous Annealing: P1(1..{args.phase1_steps}) lower={lower_consumers} 0->1, "
+            f"upper={upper_consumers}=0.0 | P2({args.phase1_steps+1}..{args.phase1_steps+args.phase2_steps}) upper 0->1 | P3: PURE 1-KV",
+            flush=True,
+        )
+
+    def _lr_mult(step_idx: int) -> float:
+        if step_idx < args.warmup_steps:
+            return float(step_idx + 1) / float(max(1, args.warmup_steps))
+        prog = float(step_idx - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     t0 = time.time()
-    rng = random.Random(args.seed + rank * 1009)
-    lm_head_w = model.lm_head.weight
+    lm_head_w = teacher.lm_head.weight
+    trainable_params = [p for g in param_groups for p in g["params"]]
 
     for step in range(args.steps):
+        step_1 = step + 1
         mult = _lr_mult(step)
-        for pg_idx, pg in enumerate(optimizer.param_groups):
-            base_lr = args.lr * (args.adapter_lr_mult if (pg_idx == 0 and backbone_params) else 1.0)
-            pg["lr"] = base_lr * mult
+        for pg, blr in zip(optimizer.param_groups, base_lrs):
+            pg["lr"] = blr * mult
+
+        anneal_map: Optional[Dict[int, float]] = None
+        lam_tag = "1KV"
+        if args.two_phase_anneal:
+            p1, p2 = max(args.phase1_steps, 0), max(args.phase2_steps, 0)
+            if p1 > 0 and step_1 <= p1:
+                lam_lo = min(1.0, float(step_1) / float(p1))
+                anneal_map = {c: lam_lo for c in lower_consumers}
+                for uc in upper_consumers:
+                    anneal_map[uc] = 0.0
+                lam_tag = f"P1:{lam_lo:.2f}"
+            elif p2 > 0 and step_1 <= p1 + p2:
+                lam_hi = min(1.0, float(step_1 - p1) / float(p2))
+                if lam_hi < 1.0:
+                    anneal_map = {uc: lam_hi for uc in upper_consumers}
+                    lam_tag = f"P2:{lam_hi:.2f}"
 
         optimizer.zero_grad(set_to_none=True)
-        kl_acc = 0.0
-        deep_kl_acc = 0.0
-        ce_acc = 0.0
+        kl_acc = deep_kl_acc = ce_acc = attn_acc = 0.0
+        last_tag = ""
 
         for micro in range(args.grad_accum):
-            ids = rng.choice(seqs)
-            if len(ids) > args.seq_len:
-                st = rng.randint(0, len(ids) - args.seq_len)
-                ids = ids[st : st + args.seq_len]
-            x = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
+            x, tok_w, mod_tag = streamer.sample(
+                device=device,
+                sink_tokens=args.sink_tokens,
+                chunk_size=args.chunk_size,
+                recall_mix_ratio=args.recall_mix_ratio,
+                recall_weight=args.recall_weight,
+                agentic_ratio=args.agentic_ratio,
+                ctx_weight=args.ctx_weight,
+            )
+            last_tag = mod_tag
             targets = x[:, 1:].contiguous()
 
+            t_aux: Optional[Dict[str, Any]] = {"collect_attn_out": True} if args.attn_loss_weight > 0.0 else None
             with torch.no_grad():
-                model.eval()
-                t_h = model.forward_hidden(x, force_full_kv=True)
+                t_h = teacher.forward_hidden(x, force_full_kv=True, aux_collector=t_aux)
                 t_idx, t_lp = extract_topk_teacher_logprobs_chunked(
                     t_h[:, :-1, :],
                     lm_head_w,
@@ -301,17 +1022,24 @@ def main() -> None:
                     chunk_tokens=args.chunk_size,
                 )
                 del t_h
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
 
             train_mod.train()
-            # Use DDP sync only on final micro-step
             sync_ctx = train_mod.no_sync() if (world_size > 1 and micro < args.grad_accum - 1) else torch.enable_grad()
             with sync_ctx:
                 if world_size > 1:
-                    s_h = train_mod(x, return_logits=False)["hidden_states"]
+                    s_h = train_mod(
+                        x,
+                        return_logits=False,
+                        anneal_lambda_map=anneal_map,
+                        teacher_aux=t_aux,
+                    )["hidden_states"]
                 else:
-                    s_h = model.forward_hidden(x, force_full_kv=False)
+                    s_h = model.forward_hidden(
+                        x,
+                        force_full_kv=False,
+                        anneal_lambda_map=anneal_map,
+                        teacher_aux=t_aux,
+                    )
                 losses = _chunked_deep_topk_kl_and_ce(
                     s_h[:, :-1, :],
                     lm_head_w,
@@ -322,34 +1050,58 @@ def main() -> None:
                     deep_chunk_weight=args.deep_chunk_weight,
                     ce_weight=args.ce_weight,
                     ce_chunk_tokens=args.chunk_size,
+                    token_weights=tok_w,
                 )
-                (losses["loss"] / float(args.grad_accum)).backward()
+                total_loss = losses["loss"]
+                a_val = 0.0
+                if t_aux is not None and t_aux.get("attn_losses") and args.attn_loss_weight > 0.0:
+                    a_loss = torch.stack(t_aux["attn_losses"]).mean()
+                    a_val = float(a_loss.detach().item())
+                    total_loss = total_loss + float(args.attn_loss_weight) * a_loss
+                (total_loss / float(args.grad_accum)).backward()
 
             kl_acc += float(losses["kl_loss"].item()) / args.grad_accum
             deep_kl_acc += float(losses["deep_kl"].item()) / args.grad_accum
             ce_acc += float(losses["ce_loss"].item()) / args.grad_accum
-            del t_idx, t_lp, s_h, losses
+            attn_acc += a_val / args.grad_accum
+            del t_idx, t_lp, s_h, losses, t_aux
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            [p for p in model.parameters() if p.requires_grad], max_norm=1.0
-        )
-        optimizer.step()
+        grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+        if math.isfinite(float(grad_norm)):
+            optimizer.step()
+        elif rank == 0:
+            print(f"[WARN step {step_1}] non-finite grad_norm={grad_norm}, skipping optimizer.step()", flush=True)
 
-        if rank == 0 and ((step + 1) % args.log_every == 0 or step == 0 or step == args.steps - 1):
+        if rank == 0 and (step_1 % args.log_every == 0 or step == 0 or step_1 == args.steps):
             dt = time.time() - t0
+            tok_done = step_1 * world_size * args.grad_accum * args.seq_len / 1e6
             print(
-                f"[step {step+1:4d}/{args.steps}] kl={kl_acc:.4f} deep_kl={deep_kl_acc:.4f} "
-                f"ce={ce_acc:.4f} gnorm={float(grad_norm):.3f} lr={optimizer.param_groups[-1]['lr']:.2e} "
-                f"elapsed={dt:.1f}s",
+                f"[step {step_1:4d}/{args.steps}] {lam_tag:7s} {last_tag:8s} kl={kl_acc:.4f} deep_kl={deep_kl_acc:.4f} "
+                f"attn={attn_acc:.4f} ce={ce_acc:.4f} gnorm={float(grad_norm):.3f} "
+                f"lr_mkmv={optimizer.param_groups[0]['lr']:.2e} tok={tok_done:.1f}M elapsed={dt:.1f}s",
                 flush=True,
             )
+
+        if eval_ids is not None and args.eval_every > 0 and (step_1 % args.eval_every == 0 or step_1 == args.steps):
+            _run_heldout_eval(model, teacher, eval_ids, step_1, rank)
+
+        if args.save_every > 0 and step_1 % args.save_every == 0 and step_1 < args.steps:
+            if world_size > 1:
+                dist.barrier()
+            if rank == 0:
+                mid_dir = os.path.join(args.save_dir, f"step_{step_1}")
+                model.eval()
+                model.export_lastkv_checkpoint(mid_dir, tokenizer=tokenizer, source_model_dir=teacher_path)
+                print(f"[LastKV-Qwen3.5] SAVED intermediate checkpoint to {mid_dir}", flush=True)
+            if world_size > 1:
+                dist.barrier()
 
     if world_size > 1:
         dist.barrier()
     if rank == 0:
         model.eval()
-        model.export_lastkv_checkpoint(args.save_dir, tokenizer=tokenizer)
-        print(f"[LastKV-Qwen3.5] SAVED checkpoint to {args.save_dir}", flush=True)
+        model.export_lastkv_checkpoint(args.save_dir, tokenizer=tokenizer, source_model_dir=teacher_path)
+        print(f"[LastKV-Qwen3.5] SAVED final checkpoint to {args.save_dir}", flush=True)
     if world_size > 1:
         dist.destroy_process_group()
 
