@@ -173,7 +173,7 @@ Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_
 | **BFCL-Style Dynamic Tools (`18.5K`, 24 cases)** | `66.67%` call · `33.33%` exact · `0%` refuse | `62.50%` call · `45.83%` exact · `0%` refuse | **`LASTKV_PIN_TOOL_SPANS=1`: `66.67%` call (100% tie) · `41.67%` exact (`+8.34 pp`) · `0%` refuse** |
 | **Exact UUID / SHA / Path (`32K / 64K / 128K`)** | `100% / 100% / 100%` (`0%` near-miss) | `100% / 100% / 88.9%` (`1` near-miss, `0` miss) | **`+ Native FP8 KV (1 KiB/tok, 20×)`: `100% / 100% / 88.9%` (`0.0 pp` compounding loss!)** |
 | **Multi-Lap Stream Regression (`walk46`, `47.5m`)** | `what 100% (36/36)` · `where 100% (6/6)` | **`what 100% (36/36)` · `where 100% (6/6)`** (`0/18` trunc) | — |
-| **vLLM V1 Live Smoke (`TP=1` & `TP=2` Multi-GPU)** | — | **`TP=1` & `TP=2` both `passed: true` (`16/16` unaligned APC @ `pos=6500`, `8/8` mini-RULER, `24`-req `0` leaked blocks)** | — |
+| **vLLM V1 Live Smoke (`TP=1` & `TP=2` + Non-2K Varlen)** | — | **`TP=1` & `TP=2` both `passed: true` (`16/16` unaligned APC @ `6500`, `16/16` non-2K continuation `[2047, 2049, 4095, 4114]`, `8/8` mini-RULER, `0` leaked blocks)** | — |
 
 ### 4.3 Edge 4B Hybrid (`LastKV-Qwen3.5-4B-Preview`, `8L → 1L [L23]`), Block-Sparse (`R16`) & Top-K Fusion (`R18`)
 
@@ -187,6 +187,8 @@ Raw sanitized JSON logs are stored in [`results/roadmap_2026/`](results/roadmap_
   - Collapsing `[L15, L19, L23] → 1` shared slot (`0` extra KV bytes!) reduces 8-lap repeated-entity temporal-binding reconstruction MSE by **`-12.23%`** (`0.0763 → 0.0670`, cosine `0.8576 → 0.8728`).
 - **Multimodal MRoPE Adapter-Only Calibration (`R22`, `results/roadmap_2026/r22_mrope_calib_qwen35.json`)**:
   - 12-step frozen-backbone adapter-only calibration (`12.04M` params) on `1,024`-frame streaming temporal-binding sequences completes in `36.3 s` on `1× H100` (`loss 0.0905 → 0.0633`, `deep_cos 0.9951 → 0.9966`).
+- **Explicit Before→After State-Transition Supervision Ablation (`R21`, `results/roadmap_2026/r21_state_transition_supervision_h100.json`)**:
+  - On real `Qwen3.5-4B` (`8L → 1L [L23]`, `8` chunks @ `C=512`, `40`-step frozen-backbone adapter-only retrofit over 8-lap repeated-entity streams), adding explicit intermediate `before -> after` transition supervision (`DeepChunkKLDistillLoss(..., transition_weight=8.0)`) outperforms final-answer-only supervision by **`+8.33 pp` joint before+after accuracy (`0.00% → 8.33%`)**, **`+4.17 pp` before-state recall (`12.50% → 16.67%`)**, and **`-0.1657` query KL (`2.3093 → 2.1436`)** (`11.3×` lower train KL, `3.692 → 0.326`).
 
 ### 4.4 Orthogonal `LastKV × MLA` (`R17`), H100 `50 MB` L2 Residency (`R19`) & Always-On Streaming VLM (`R15`)
 

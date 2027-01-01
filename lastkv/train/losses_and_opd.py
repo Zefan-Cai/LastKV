@@ -26,6 +26,7 @@ class DeepChunkKLDistillLoss(nn.Module):
         ce_weight: float = 0.0,
         chunk_size: int = 2048,
         deep_chunk_weight: float = 4.0,
+        transition_weight: float = 8.0,
         ignore_index: int = -100,
     ) -> None:
         super().__init__()
@@ -34,6 +35,7 @@ class DeepChunkKLDistillLoss(nn.Module):
         self.ce_weight = float(ce_weight)
         self.chunk_size = int(chunk_size)
         self.deep_chunk_weight = float(deep_chunk_weight)
+        self.transition_weight = float(transition_weight)
         self.ignore_index = int(ignore_index)
 
     def forward(
@@ -43,6 +45,7 @@ class DeepChunkKLDistillLoss(nn.Module):
         *,
         labels: Optional[torch.Tensor] = None,
         positions: Optional[torch.Tensor] = None,
+        transition_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         B, S, V = student_logits.shape
         device = student_logits.device
@@ -58,9 +61,19 @@ class DeepChunkKLDistillLoss(nn.Module):
             torch.full((B, S), self.deep_chunk_weight, device=device, dtype=torch.float32),
             torch.ones((B, S), device=device, dtype=torch.float32),
         )
+        t_mask_f: Optional[torch.Tensor] = None
+        if transition_mask is not None:
+            t_mask_f = (transition_mask.to(device=device) > 0).float()
+            pos_w = torch.where(
+                t_mask_f > 0.0,
+                pos_w * self.transition_weight,
+                pos_w,
+            )
         if labels is not None:
             valid = (labels != self.ignore_index).float()
             pos_w = pos_w * valid
+            if t_mask_f is not None:
+                t_mask_f = t_mask_f * valid
         denom = pos_w.sum().clamp_min(1.0)
 
         s_logp = F.log_softmax(student_logits.float() / t, dim=-1)
@@ -71,6 +84,11 @@ class DeepChunkKLDistillLoss(nn.Module):
 
         loss = self.kl_weight * kl_loss
         ce_loss = kl_loss.new_zeros(())
+        transition_kl = kl_loss.new_zeros(())
+        transition_ce = kl_loss.new_zeros(())
+        if t_mask_f is not None and t_mask_f.sum().item() > 0.0:
+            transition_kl = (kl_tok * t_mask_f).sum() / t_mask_f.sum().clamp_min(1.0)
+
         if self.ce_weight > 0.0 and labels is not None:
             ce_tok = F.cross_entropy(
                 student_logits.float().reshape(-1, V),
@@ -80,11 +98,15 @@ class DeepChunkKLDistillLoss(nn.Module):
             ).view(B, S)
             ce_loss = (ce_tok * pos_w).sum() / denom
             loss = loss + self.ce_weight * ce_loss
+            if t_mask_f is not None and t_mask_f.sum().item() > 0.0:
+                transition_ce = (ce_tok * t_mask_f).sum() / t_mask_f.sum().clamp_min(1.0)
 
         return {
             "loss": loss,
             "kl_loss": kl_loss.detach(),
             "ce_loss": ce_loss.detach(),
+            "transition_kl_loss": transition_kl.detach(),
+            "transition_ce_loss": transition_ce.detach(),
         }
 
 

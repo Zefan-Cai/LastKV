@@ -168,12 +168,75 @@ def _make_bounded_cot_csp_sample(rng: random.Random, idx: int) -> Dict:
     }
 
 
+def _make_repeated_entity_transition_sample(rng: random.Random, idx: int, n_laps: int = 8) -> Dict:
+    """R21: 8-lap repeated-entity state log with explicit before->after intermediate transitions."""
+    entities = ["Table_Alpha", "Table_Bravo", "Table_Cedar", "Table_Delta"]
+    items_pool = [
+        "ceramic mug", "copper wrench", "green notebook", "silver stapler",
+        "brass compass", "blue headset", "glass bottle", "red thermos",
+        "amber vial", "steel scissors", "canvas pouch", "quartz watch",
+    ]
+    log_lines: List[str] = []
+    intermediate_transitions: List[Dict] = []
+    last_state: Dict[str, tuple[str, int, List[str]]] = {}
+    t_sec = 10
+    for lap in range(1, n_laps + 1):
+        for ent in entities:
+            ts = f"{t_sec // 60:02d}:{t_sec % 60:02d}"
+            curr = rng.sample(items_pool, 3)
+            log_lines.append(f"[{ts} | Lap {lap}] {ent}: {', '.join(curr)}")
+            if ent in last_state:
+                p_ts, p_lap, p_val = last_state[ent]
+                intermediate_transitions.append({
+                    "entity": ent,
+                    "prev_lap": p_lap,
+                    "prev_ts": p_ts,
+                    "prev_value": p_val,
+                    "curr_lap": lap,
+                    "curr_ts": ts,
+                    "curr_value": curr,
+                })
+            last_state[ent] = (ts, lap, curr)
+            t_sec += rng.randint(45, 75)
+
+    target = rng.choice(intermediate_transitions[len(entities) :])
+    prompt = (
+        "Timestamped multi-lap inspection log:\n"
+        + "\n".join(log_lines)
+        + f"\n\nQuery: Using binary timestamp lookup (no frame-by-frame enumeration), "
+        f"report BOTH the previous state (before) and updated state (after) for {target['entity']} "
+        f"at {target['curr_ts']} (Lap {target['curr_lap']}). Output JSON with keys "
+        "entity, prev_ts, before_items, curr_ts, after_items."
+    )
+    reference = json.dumps({
+        "entity": target["entity"],
+        "prev_ts": target["prev_ts"],
+        "before_items": target["prev_value"],
+        "curr_ts": target["curr_ts"],
+        "after_items": target["curr_value"],
+    })
+    return {
+        "id": f"r21_transition_{idx:05d}",
+        "category": "repeated_entity_state_transitions",
+        "prompt": prompt,
+        "reference_answer": reference,
+        "intermediate_transitions": intermediate_transitions,
+        "checks": {
+            "n_laps": n_laps,
+            "n_intermediate_supervision_signals": len(intermediate_transitions),
+            "target_entity": target["entity"],
+            "target_ts": target["curr_ts"],
+        },
+    }
+
+
 def build_targeted_mix(num_samples: int = 100, seed: int = 42, distractor_paras: int = 8) -> List[Dict]:
-    """Generate the R12 targeted retrofit dataset with deterministic ratios."""
+    """Generate the R12 + R21 targeted retrofit dataset with deterministic ratios."""
     rng = random.Random(seed)
-    n_multihop = max(1, int(round(num_samples * 0.45)))
-    n_rubric = max(1, int(round(num_samples * 0.30)))
-    n_csp = max(1, num_samples - n_multihop - n_rubric)
+    n_multihop = max(1, int(round(num_samples * 0.35)))
+    n_rubric = max(1, int(round(num_samples * 0.25)))
+    n_csp = max(1, int(round(num_samples * 0.20)))
+    n_trans = max(1, num_samples - n_multihop - n_rubric - n_csp)
 
     samples: List[Dict] = []
     for i in range(n_multihop):
@@ -182,6 +245,8 @@ def build_targeted_mix(num_samples: int = 100, seed: int = 42, distractor_paras:
         samples.append(_make_strict_rubric_sample(rng, i))
     for i in range(n_csp):
         samples.append(_make_bounded_cot_csp_sample(rng, i))
+    for i in range(n_trans):
+        samples.append(_make_repeated_entity_transition_sample(rng, i))
 
     rng.shuffle(samples)
     return samples[:num_samples]

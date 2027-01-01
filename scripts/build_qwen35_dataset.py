@@ -272,20 +272,23 @@ def main() -> None:
         f2 = rem - f1
         return (head_ids + sample_filler(f1) + ma_ids + sample_filler(f2) + mb_ids)[:seq_len]
 
-    def make_repeated_entity_temporal(seq_len: int) -> List[int]:
-        """R21: 8-lap repeated-entity temporal binding + binary/jump-search localization CoT."""
+    def make_repeated_entity_temporal(seq_len: int) -> tuple[List[int], List[List[int]]]:
+        """R21: 8-lap repeated-entity temporal binding with explicit before->after
+        intermediate state-transition supervision spans + binary-jump CoT."""
         n_laps = 8
         n_stations = rng.randint(10, 12)
         stations = STATIONS[:n_stations]
-        # Each visit spaced ~30s apart across ~47.5 minutes (2850s)
         total_visits = n_laps * n_stations
         step_sec = max(15, int(2850 // total_visits))
-        events: List[tuple[int, int, str, List[str]]] = []
+        events: List[tuple[int, int, str, List[str], tuple[int, int, List[str]] | None]] = []
+        last_seen: dict[str, tuple[int, int, List[str]]] = {}
         t_sec = rng.randint(5, 25)
         for lap in range(1, n_laps + 1):
             for st in stations:
                 items = rng.sample(OBJECTS, 3)
-                events.append((t_sec, lap, st, items))
+                prev = last_seen.get(st)
+                events.append((t_sec, lap, st, items, prev))
+                last_seen[st] = (t_sec, lap, items)
                 t_sec += step_sec + rng.randint(-4, 4)
 
         def _fmt_ts(sec: int) -> str:
@@ -293,47 +296,71 @@ def main() -> None:
 
         # Pick 2 distinct query events on repeated stations from different laps
         q_idxs = sorted(rng.sample(range(n_stations, len(events)), 2))
-        q1_t, q1_lap, q1_st, q1_items = events[q_idxs[0]]
-        q2_t, q2_lap, q2_st, q2_items = events[q_idxs[1]]
+        q1_t, q1_lap, q1_st, q1_items, q1_prev = events[q_idxs[0]]
+        q2_t, q2_lap, q2_st, q2_items, q2_prev = events[q_idxs[1]]
         mid_ev = events[len(events) // 2]
 
-        event_strs = [
-            f"\n[LOG {_fmt_ts(ts)} | Lap {lap}] Inspecting {st}: items present = {', '.join(its)}.\n"
-            for ts, lap, st, its in events
-        ]
-        # Concise jump-search / binary-timestamp-localization CoT (explicitly avoids linear frame enumeration!)
+        # Build explicit before->after state-transition supervision tokens at every revisit
+        event_chunks: List[tuple[List[int], List[int]]] = []
+        for ts, lap, st, its, prev in events:
+            obs_s = f"\n[LOG {_fmt_ts(ts)} | Lap {lap}] Inspecting {st}: items present = {', '.join(its)}.\n"
+            obs_ids = tok.encode(obs_s, add_special_tokens=False)
+            if prev is not None:
+                p_ts, p_lap, p_its = prev
+                delta_s = (
+                    f"[STATE_TRANSITION {_fmt_ts(ts)} | {st}] "
+                    f"before@{_fmt_ts(p_ts)} (Lap {p_lap}): {', '.join(p_its)} -> "
+                    f"after@{_fmt_ts(ts)} (Lap {lap}): {', '.join(its)}.\n"
+                )
+                delta_ids = tok.encode(delta_s, add_special_tokens=False)
+            else:
+                delta_ids = []
+            event_chunks.append((obs_ids, delta_ids))
+
+        # Concise jump-search / binary-timestamp-localization CoT + explicit before/after recall
+        q1_prev_s = f"{', '.join(q1_prev[2])} (at {_fmt_ts(q1_prev[0])})" if q1_prev else "none"
+        q2_prev_s = f"{', '.join(q2_prev[2])} (at {_fmt_ts(q2_prev[0])})" if q2_prev else "none"
         qa_tail = (
             "<|im_start|>user\n"
-            f"Based strictly on the timestamped patrol log above:\n"
-            f"1) What 3 items were on {q1_st} at {_fmt_ts(q1_t)}?\n"
-            f"2) What 3 items were on {q2_st} at {_fmt_ts(q2_t)}?\n"
+            "Based strictly on the timestamped patrol log above:\n"
+            f"1) At {_fmt_ts(q1_t)}, what changed on {q1_st} (state BEFORE vs AFTER)?\n"
+            f"2) At {_fmt_ts(q2_t)}, what changed on {q2_st} (state BEFORE vs AFTER)?\n"
             "Jump directly to each target timestamp rather than listing every frame chronologically.<|im_end|>\n"
             "<|im_start|>assistant\n"
             "<think>\n"
             f"Use binary timestamp localization instead of enumerating all {len(events)} entries.\n"
             f"- Log spans {_fmt_ts(events[0][0])} to {_fmt_ts(events[-1][0])}, midpoint {_fmt_ts(mid_ev[0])} (Lap {mid_ev[1]}).\n"
-            f"- Target 1 ({_fmt_ts(q1_t)}, {q1_st}) falls in Lap {q1_lap}: direct entry shows {', '.join(q1_items)}.\n"
-            f"- Target 2 ({_fmt_ts(q2_t)}, {q2_st}) falls in Lap {q2_lap}: direct entry shows {', '.join(q2_items)}.\n"
+            f"- Target 1 ({_fmt_ts(q1_t)}, {q1_st}, Lap {q1_lap}): before={q1_prev_s} -> after={', '.join(q1_items)}.\n"
+            f"- Target 2 ({_fmt_ts(q2_t)}, {q2_st}, Lap {q2_lap}): before={q2_prev_s} -> after={', '.join(q2_items)}.\n"
             "</think>\n"
-            f"1) At {_fmt_ts(q1_t)} (Lap {q1_lap}), {q1_st} held: {', '.join(q1_items)}.\n"
-            f"2) At {_fmt_ts(q2_t)} (Lap {q2_lap}), {q2_st} held: {', '.join(q2_items)}.<|im_end|>"
+            f"1) At {_fmt_ts(q1_t)} (Lap {q1_lap}), {q1_st} transitioned from [{q1_prev_s}] to [{', '.join(q1_items)}].\n"
+            f"2) At {_fmt_ts(q2_t)} (Lap {q2_lap}), {q2_st} transitioned from [{q2_prev_s}] to [{', '.join(q2_items)}].<|im_end|>"
         )
         tail_ids = tok.encode(qa_tail, add_special_tokens=False)
-        ev_toks = [tok.encode(s, add_special_tokens=False) for s in event_strs]
-        total_ev_toks = sum(len(x) for x in ev_toks)
+        total_ev_toks = sum(len(o) + len(d) for o, d in event_chunks)
         filler_budget = max(256, seq_len - len(tail_ids) - total_ev_toks)
-        # Distribute filler evenly across visits so timestamps span the entire long context
-        per_gap = filler_budget // (len(ev_toks) + 1)
+        per_gap = filler_budget // (len(event_chunks) + 1)
+
         seq: List[int] = []
-        for et in ev_toks:
+        transition_spans: List[List[int]] = []
+        for obs_ids, delta_ids in event_chunks:
             if per_gap > 0:
                 seq.extend(sample_filler(per_gap))
-            seq.extend(et)
+            seq.extend(obs_ids)
+            if delta_ids:
+                t_start = len(seq)
+                seq.extend(delta_ids)
+                t_end = min(len(seq), seq_len)
+                if t_start < seq_len:
+                    transition_spans.append([t_start, t_end])
         rem_fill = max(0, seq_len - len(seq) - len(tail_ids))
         if rem_fill > 0:
             seq.extend(sample_filler(rem_fill))
+        tail_start = len(seq)
         seq.extend(tail_ids)
-        return seq[:seq_len]
+        if tail_start < seq_len:
+            transition_spans.append([tail_start, min(len(seq), seq_len)])
+        return seq[:seq_len], transition_spans
 
     def write_mix(filename: str, seq_len: int, n_total: int) -> None:
         if args.only_lengths:
@@ -346,7 +373,13 @@ def main() -> None:
         n_needle = int(n_total * 0.20)
         n_tool = n_total - n_doc - n_temporal - n_needle
         items = [{"kind": "doc", "input_ids": sample_filler(seq_len)} for _ in range(n_doc)]
-        items += [{"kind": "repeated_entity_temporal", "input_ids": make_repeated_entity_temporal(seq_len)} for _ in range(n_temporal)]
+        for _ in range(n_temporal):
+            t_ids, t_spans = make_repeated_entity_temporal(seq_len)
+            items.append({
+                "kind": "repeated_entity_temporal",
+                "input_ids": t_ids,
+                "transition_spans": t_spans,
+            })
         items += [{"kind": "needle", "input_ids": make_needle(seq_len)} for _ in range(n_needle)]
         items += [{"kind": "dynamic_tool", "input_ids": make_dynamic_tool(seq_len)} for _ in range(n_tool)]
         rng.shuffle(items)

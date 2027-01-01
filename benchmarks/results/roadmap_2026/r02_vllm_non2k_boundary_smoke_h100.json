@@ -1,0 +1,23 @@
+{
+  "model": "LastKV-Qwen4-Preview",
+  "tensor_parallel_size": 1,
+  "passed": true,
+  "gate1_short_preview": "it stores the key and value tensors for each token in the context, so that when generating a new tok",
+  "gate2_apc_6500_exact": true,
+  "gate2_apc_6500_matched_tokens": "16/16",
+  "gate2b_non2k_varlen_continuation_exact": true,
+  "gate2b_non2k_varlen_matched_tokens": "16/16",
+  "gate2b_non2k_boundaries": [
+    2047,
+    2049,
+    4095,
+    4114
+  ],
+  "gate3_mini_ruler_hits": "8/8",
+  "gate3_mini_ruler_acc": 100.0,
+  "gate4_concurrent_reqs": 24,
+  "gate4_init_free_blocks": 1255,
+  "gate4_final_free_blocks": 1255,
+  "gate4_leaked_ref_blocks": 0,
+  "elapsed_s": 131.1
+}

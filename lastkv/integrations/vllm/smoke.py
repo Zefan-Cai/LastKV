@@ -123,6 +123,28 @@ def run_live_smoke(
     apc_match = sum(int(a == b) for a, b in zip(cold_toks, warm_toks))
     apc_exact = bool(cold_toks and warm_toks and (cold_toks[0] == warm_toks[0]) and (apc_match >= 15))
 
+    # Gate 2b (R02): Non-2K-multiple variable-length multi-segment concatenation & continuation
+    # Straddles C=2048 and 2C=4096 at prime/off-by-one lengths: 2047 -> 2049 -> 4095 -> 4114 + suffix!
+    varlen_base = prefix_ids[:4114]
+    varlen_full = varlen_base + suffix_ids
+    if kv_mgr is not None:
+        kv_mgr.reset_prefix_cache()
+    else:
+        llm.reset_prefix_cache()
+    v_cold = llm.generate([{"prompt_token_ids": varlen_full}], SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True))[0]
+    v_cold_toks = list(v_cold.outputs[0].token_ids)
+    if kv_mgr is not None:
+        kv_mgr.reset_prefix_cache()
+    else:
+        llm.reset_prefix_cache()
+    # Incrementally extend across non-2048-multiple boundaries (C-1=2047, C+1=2049, 2C-1=4095, 4114)
+    for cut in (2047, 2049, 4095, 4114):
+        _ = llm.generate([{"prompt_token_ids": varlen_base[:cut]}], SamplingParams(temperature=0.0, max_tokens=2, ignore_eos=True))
+    v_warm = llm.generate([{"prompt_token_ids": varlen_full}], SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True))[0]
+    v_warm_toks = list(v_warm.outputs[0].token_ids)
+    varlen_match = sum(int(a == b) for a, b in zip(v_cold_toks, v_warm_toks))
+    varlen_exact = bool(v_cold_toks and v_warm_toks and (v_cold_toks[0] == v_warm_toks[0]) and (varlen_match >= 15))
+
     # Gate 3: Mini-RULER needle retrieval (4 @ 8K + 4 @ 18K)
     rng = random.Random(20260401)
     needle_cases = []
@@ -168,7 +190,7 @@ def run_live_smoke(
         final_free = None
         leaked_refs = 0
         pool_ok = True
-    passed = apc_exact and (needle_acc >= 87.5) and pool_ok
+    passed = apc_exact and varlen_exact and (needle_acc >= 87.5) and pool_ok
 
     report = {
         "model": os.path.basename(model.rstrip("/")) if os.path.isdir(model) else model,
@@ -177,6 +199,9 @@ def run_live_smoke(
         "gate1_short_preview": short_txt[:100],
         "gate2_apc_6500_exact": apc_exact,
         "gate2_apc_6500_matched_tokens": f"{apc_match}/{len(cold_toks)}",
+        "gate2b_non2k_varlen_continuation_exact": varlen_exact,
+        "gate2b_non2k_varlen_matched_tokens": f"{varlen_match}/{len(v_cold_toks)}",
+        "gate2b_non2k_boundaries": [2047, 2049, 4095, 4114],
         "gate3_mini_ruler_hits": f"{needle_hits}/{len(needle_cases)}",
         "gate3_mini_ruler_acc": round(needle_acc, 2),
         "gate4_concurrent_reqs": concurrent_reqs,

@@ -25,10 +25,17 @@ def test_r12_multihop_constraint_mix_builder(tmp_path) -> None:
     sys.path.insert(0, os.path.join(repo_root, "scripts"))
     from build_multihop_constraint_retrofit_mix import build_targeted_mix
 
-    samples = build_targeted_mix(num_samples=30, seed=7, distractor_paras=2)
-    assert len(samples) == 30
+    samples = build_targeted_mix(num_samples=32, seed=7, distractor_paras=2)
+    assert len(samples) == 32
     cats = {s["category"] for s in samples}
-    assert cats == {"multihop_table_qa", "strict_rubric_constraints", "bounded_cot_csp"}
+    assert cats == {
+        "multihop_table_qa",
+        "strict_rubric_constraints",
+        "bounded_cot_csp",
+        "repeated_entity_state_transitions",
+    }
+    trans = [s for s in samples if s["category"] == "repeated_entity_state_transitions"]
+    assert all(len(s["intermediate_transitions"]) >= 20 for s in trans)
 
     for s in samples:
         assert s["prompt"] and s["reference_answer"]

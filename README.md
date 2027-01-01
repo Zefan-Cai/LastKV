@@ -181,12 +181,22 @@ vllm serve ZefanCai/LastKV-Qwen4-Preview --trust-remote-code --tensor-parallel-s
 # Revert byte-for-byte back to the original vLLM installation at any time
 lastkv-patch-vllm --revert
 
-# 1-command vLLM V1 long-context smoke test (supports --tensor-parallel-size 1 or 2+)
+# 1-command vLLM V1 long-context smoke test (supports --tensor-parallel-size 1 or 2+; includes non-2K continuation)
 python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview --tensor-parallel-size 2
+
+# Dedicated long-context non-2K boundary smoke & 64-req hybrid shared-pool refcount unit suites
+pytest -q tests/test_vllm_longctx_smoke.py tests/test_shared_pool_refcount.py
 
 # Auto-detect full-attention layers & KV budget on any HF Transformer or Hybrid model
 lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
 ```
+
+#### Verified vLLM Releases & Regression Gates (`R02` / `R09`)
+
+| Verified vLLM Version / Tag | Overlay Target (`--target auto`) | Tested Parallelism & Features | 1-Line Verification Command |
+| :--- | :---: | :--- | :--- |
+| **`vLLM 0.35.0`** (V1 Engine) | `vllm-0.35` (`lastkv/integrations/vllm/qwen4_overlay/`) | `TP=1` & `TP=2` Replicated QSA, BF16/FP8 KV, `1M` `B=1` on `1×H100`, non-2K APC continuation (`2047/2049/4095/6500`), `LASTKV_PIN_TOOL_SPANS=1` | `python -m lastkv.integrations.vllm.smoke --model ZefanCai/LastKV-Qwen4-Preview --tensor-parallel-size 2` |
+| **`vLLM 0.36.0`** (V1 Engine) | `vllm-0.36` ([`contrib/vllm-0.36.0-qwen4-tp2/`](contrib/vllm-0.36.0-qwen4-tp2/README.md)) | `TP=2+` Replicated QSA, FP8 KV (`47.8M`-tok KV pool / `45.6×` 1M concurrency), runtime PEFT LoRA, `qsa_lastkv_expand`, `R01/R02/R04` hooks | `pytest -q tests/test_vllm_036_tp_overlay.py tests/test_vllm_longctx_smoke.py tests/test_shared_pool_refcount.py` |
 
 ---
 

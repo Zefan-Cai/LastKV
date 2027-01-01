@@ -7,6 +7,7 @@ from lastkv.models.hf_retrofit.pinned_spans import (
     pinned_block_ids_for_spans,
 )
 from lastkv.models.hf_retrofit.retrofit import (
+    LastKVIncrementalSession,
     LastKVRetrofitConfig,
     LastKVRetrofittedCausalLM,
     load_lastkv_retrofitted,
@@ -14,6 +15,7 @@ from lastkv.models.hf_retrofit.retrofit import (
 )
 
 __all__ = [
+    "LastKVIncrementalSession",
     "LastKVRetrofitConfig",
     "LastKVRetrofittedCausalLM",
     "retrofit_hf_causal_lm",

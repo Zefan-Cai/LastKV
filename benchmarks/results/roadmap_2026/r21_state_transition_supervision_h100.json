@@ -1,0 +1,70 @@
+{
+  "device": "NVIDIA H100 80GB HBM3",
+  "model": "Qwen3.5-4B",
+  "config": {
+    "donor_layer": 23,
+    "seq_len": 4096,
+    "chunk_size": 512,
+    "num_chunks": 8,
+    "steps": 40,
+    "eval_samples": 24,
+    "trainable_adapter_params": 12044032
+  },
+  "full_kv_teacher_8L": {
+    "before_state_acc_pct": 50.0,
+    "after_state_acc_pct": 100.0,
+    "both_before_after_acc_pct": 50.0,
+    "lap_aliasing_error_rate_pct": 0.0,
+    "query_kl_vs_teacher": 0.0
+  },
+  "zeroshot_1kv_unadapted": {
+    "before_state_acc_pct": 0.0,
+    "after_state_acc_pct": 0.0,
+    "both_before_after_acc_pct": 0.0,
+    "lap_aliasing_error_rate_pct": 79.17,
+    "query_kl_vs_teacher": 4.6372
+  },
+  "retrofit_final_answer_only": {
+    "steps": 40,
+    "elapsed_s": 170.14,
+    "final_train_metrics": {
+      "loss": 6.23443,
+      "kl_loss": 3.69212,
+      "ce_loss": 5.08463,
+      "transition_kl_loss": 0.0,
+      "transition_ce_loss": 0.0
+    },
+    "heldout_eval": {
+      "before_state_acc_pct": 12.5,
+      "after_state_acc_pct": 20.83,
+      "both_before_after_acc_pct": 0.0,
+      "lap_aliasing_error_rate_pct": 37.5,
+      "query_kl_vs_teacher": 2.3093
+    }
+  },
+  "retrofit_intermediate_before_after_transitions": {
+    "steps": 40,
+    "elapsed_s": 69.2,
+    "final_train_metrics": {
+      "loss": 0.55488,
+      "kl_loss": 0.32638,
+      "ce_loss": 0.457,
+      "transition_kl_loss": 0.30477,
+      "transition_ce_loss": 0.51821
+    },
+    "heldout_eval": {
+      "before_state_acc_pct": 16.67,
+      "after_state_acc_pct": 20.83,
+      "both_before_after_acc_pct": 8.33,
+      "lap_aliasing_error_rate_pct": 79.17,
+      "query_kl_vs_teacher": 2.1436
+    }
+  },
+  "gain_intermediate_vs_final_only": {
+    "before_state_acc_pp": 4.17,
+    "after_state_acc_pp": 0.0,
+    "both_before_after_acc_pp": 8.33,
+    "lap_aliasing_error_reduction_pp": -41.67,
+    "query_kl_reduction": 0.1657
+  }
+}

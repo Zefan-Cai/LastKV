@@ -192,6 +192,21 @@ def _dual_zone_causal_attn(
     return o_tot
 
 
+@dataclass
+class LastKVIncrementalSession:
+    """Stateful 1-KV incremental prefill / continuation / decode session."""
+
+    batch_size: int
+    max_seq_len: int
+    device: torch.device
+    dtype: torch.dtype
+    donor_caches: Dict[int, StaticLastKVCache]
+    consumer_windows: Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]
+    consumer_pins: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]
+    pin_mask_total: Optional[torch.Tensor] = None
+    cur_pos: int = 0
+
+
 class LastKVRetrofittedCausalLM(nn.Module):
     """Wraps a standard HuggingFace GQA CausalLM for ``N -> 1L`` LastKV post-training & inference."""
 
@@ -610,46 +625,86 @@ class LastKVRetrofittedCausalLM(nn.Module):
         }
 
     @torch.no_grad()
-    def prefill_and_generate(
+    def create_incremental_session(
         self,
-        input_ids: torch.Tensor,
-        max_new_tokens: int = 16,
+        batch_size: int,
+        max_seq_len: int,
         *,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
         pinned_full_kv_spans: SpansInput = None,
-    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-        """Greedy autoregressive generation using real ``1-KV`` donor ``StaticLastKVCache`` + bounded consumer windows."""
-        B, S_prompt = input_ids.shape
-        total_max = S_prompt + int(max_new_tokens)
-        device = input_ids.device
-        dtype = self.backbone.embed_tokens.weight.dtype
-        C = self.retrofit_config.chunk_size
-        sink = self.retrofit_config.sink_tokens
-
-        norm_spans = normalize_batch_pinned_spans(pinned_full_kv_spans, B, seq_len=total_max)
+    ) -> LastKVIncrementalSession:
+        """Allocate a zero-copy stateful 1-KV session for arbitrary-length continuation & decode."""
+        dev = self.backbone.embed_tokens.weight.device if device is None else device
+        dt = self.backbone.embed_tokens.weight.dtype if dtype is None else dtype
+        norm_spans = normalize_batch_pinned_spans(pinned_full_kv_spans, batch_size, seq_len=max_seq_len)
         pin_mask_total: Optional[torch.Tensor] = None
         if norm_spans is not None:
-            m = torch.zeros(total_max, dtype=torch.bool, device=device)
+            m = torch.zeros(max_seq_len, dtype=torch.bool, device=dev)
             for sp_list in norm_spans:
-                m |= pinned_spans_to_mask(sp_list, total_max, device=device)
+                m |= pinned_spans_to_mask(sp_list, max_seq_len, device=dev)
             if m.any():
                 pin_mask_total = m
 
         donor_caches: Dict[int, StaticLastKVCache] = {
-            d: StaticLastKVCache(B, self.num_kv_heads, total_max, self.head_dim, device=device, dtype=dtype)
+            d: StaticLastKVCache(batch_size, self.num_kv_heads, max_seq_len, self.head_dim, device=dev, dtype=dt)
             for d in self.donor_layers
         }
-        # Consumer layers hold at most the last C tokens (plus optional sink & pinned tool spans)
         consumer_windows: Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = {
             l_idx: (None, None) for l_idx in self.consumer_to_donor
         }
         consumer_pins: Dict[int, List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {
             l_idx: [] for l_idx in self.consumer_to_donor
         }
+        return LastKVIncrementalSession(
+            batch_size=batch_size,
+            max_seq_len=max_seq_len,
+            device=dev,
+            dtype=dt,
+            donor_caches=donor_caches,
+            consumer_windows=consumer_windows,
+            consumer_pins=consumer_pins,
+            pin_mask_total=pin_mask_total,
+            cur_pos=0,
+        )
 
-        def _step_tokens(tok_ids: torch.Tensor, start_pos: int) -> torch.Tensor:
-            cur_len = tok_ids.shape[1]
-            h = self.backbone.embed_tokens(tok_ids)
-            pos_ids = torch.arange(start_pos, start_pos + cur_len, device=device, dtype=torch.long).unsqueeze(0).expand(B, cur_len)
+    @torch.no_grad()
+    def incremental_prefill_or_decode(
+        self,
+        session: LastKVIncrementalSession,
+        token_ids: torch.Tensor,
+        *,
+        return_all_logits: bool = False,
+    ) -> torch.Tensor:
+        """Advance a stateful 1-KV session by an arbitrary variable-length token segment.
+
+        Supports any non-chunk-multiple segment length (e.g. ``C-1``, ``1``, ``C+1``,
+        prime lengths) by internally sub-slicing steps to ``<= chunk_size`` so every
+        query position ``i`` always sees all required donor keys ``<= i - C``.
+        """
+        B, total_new = token_ids.shape
+        if B != session.batch_size:
+            raise ValueError(f"Batch size mismatch: got {B}, expected {session.batch_size}")
+        if session.cur_pos + total_new > session.max_seq_len:
+            raise ValueError(
+                f"Session max_seq_len={session.max_seq_len} exceeded ({session.cur_pos + total_new})"
+            )
+        device = session.device
+        C = self.retrofit_config.chunk_size
+        sink = self.retrofit_config.sink_tokens
+        pin_mask_total = session.pin_mask_total
+        donor_caches = session.donor_caches
+        consumer_windows = session.consumer_windows
+        consumer_pins = session.consumer_pins
+
+        def _step_sub(sub_ids: torch.Tensor, start_pos: int) -> torch.Tensor:
+            cur_len = sub_ids.shape[1]
+            h = self.backbone.embed_tokens(sub_ids)
+            pos_ids = (
+                torch.arange(start_pos, start_pos + cur_len, device=device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(B, cur_len)
+            )
             cos, sin = _compute_rotary_cos_sin(
                 getattr(self.backbone, "rotary_emb", None), h, pos_ids, self.head_dim, self.rope_theta
             )
@@ -670,7 +725,6 @@ class LastKVRetrofittedCausalLM(nn.Module):
                     k_loc = torch.cat([wk, k_new], dim=2) if wk is not None else k_new
                     v_loc = torch.cat([wv, v_new], dim=2) if wv is not None else v_new
                     s_loc = k_loc.shape[2]
-                    # Donor history strictly before local window
                     dc = donor_caches[d_id]
                     don_len = dc.seq_len
                     far_end = max(0, start_pos + cur_len - C)
@@ -690,7 +744,6 @@ class LastKVRetrofittedCausalLM(nn.Module):
                         k_p = torch.arange(s_loc, device=device).unsqueeze(0)
                         own_mask = (k_p <= q_p) & (q_p - k_p < C)
 
-                    # Prepend own sink & pinned spans strictly older than local window
                     if consumer_pins[l_idx]:
                         k_pin = torch.cat([x[0] for x in consumer_pins[l_idx]], dim=2)
                         v_pin = torch.cat([x[1] for x in consumer_pins[l_idx]], dim=2)
@@ -730,7 +783,6 @@ class LastKVRetrofittedCausalLM(nn.Module):
                             q, k_loc_use, v_loc_use, attn_mask=own_mask_use, is_causal=False
                         )
 
-                    # Store sink & pinned tokens for future steps
                     keep_local = torch.zeros(cur_len, dtype=torch.bool, device=device)
                     if sink > 0 and start_pos < sink:
                         keep_local[: min(cur_len, sink - start_pos)] = True
@@ -741,7 +793,6 @@ class LastKVRetrofittedCausalLM(nn.Module):
                         consumer_pins[l_idx].append(
                             (k_new[:, :, idx_loc, :], v_new[:, :, idx_loc, :], idx_loc + start_pos)
                         )
-                    # Keep C - 1 tokens so the next token sees exactly C own tokens, itself included
                     drop = s_loc - (C - 1)
                     if drop > 0:
                         k_loc = k_loc[:, :, drop:, :].contiguous()
@@ -749,21 +800,49 @@ class LastKVRetrofittedCausalLM(nn.Module):
                     consumer_windows[l_idx] = (k_loc, v_loc)
                 h = self._run_decoder_layer_with_attn_out(layer, h, attn_out)
             h = self.backbone.norm(h)
+            if return_all_logits:
+                return self.lm_head(h) if self.lm_head is not None else h
             return self.lm_head(h[:, -1:, :]) if self.lm_head is not None else h[:, -1:, :]
 
-        # Chunked prefill
-        last_logits = None
-        for c_start in range(0, S_prompt, C):
-            c_end = min(c_start + C, S_prompt)
-            last_logits = _step_tokens(input_ids[:, c_start:c_end], c_start)
+        chunks_out: List[torch.Tensor] = []
+        offset = 0
+        while offset < total_new:
+            sub_len = min(C, total_new - offset)
+            sub_logits = _step_sub(token_ids[:, offset : offset + sub_len], session.cur_pos)
+            session.cur_pos += sub_len
+            offset += sub_len
+            if return_all_logits:
+                chunks_out.append(sub_logits)
+            else:
+                chunks_out = [sub_logits]
+        return torch.cat(chunks_out, dim=1) if return_all_logits else chunks_out[-1]
+
+    @torch.no_grad()
+    def prefill_and_generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 16,
+        *,
+        pinned_full_kv_spans: SpansInput = None,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Greedy autoregressive generation using real ``1-KV`` donor ``StaticLastKVCache`` + bounded consumer windows."""
+        B, S_prompt = input_ids.shape
+        total_max = S_prompt + int(max_new_tokens)
+        dtype = self.backbone.embed_tokens.weight.dtype
+        session = self.create_incremental_session(
+            B,
+            total_max,
+            device=input_ids.device,
+            dtype=dtype,
+            pinned_full_kv_spans=pinned_full_kv_spans,
+        )
+        last_logits = self.incremental_prefill_or_decode(session, input_ids, return_all_logits=False)
 
         generated = [input_ids]
-        cur_pos = S_prompt
         for _ in range(int(max_new_tokens)):
             next_tok = last_logits.argmax(dim=-1)
             generated.append(next_tok)
-            last_logits = _step_tokens(next_tok, cur_pos)
-            cur_pos += 1
+            last_logits = self.incremental_prefill_or_decode(session, next_tok, return_all_logits=False)
 
         seq = torch.cat(generated, dim=1)
         report = self.cache_memory_report(B, seq.shape[1], dtype=dtype)
