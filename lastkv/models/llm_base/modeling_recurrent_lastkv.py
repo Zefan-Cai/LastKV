@@ -37,6 +37,8 @@ except ImportError:  # pragma: no cover - standalone PyTorch without transformer
     class PreTrainedModel(nn.Module):  # type: ignore[no-redef]
         config_class = RecurrentLastKVConfig
         base_model_prefix = "model"
+        _supports_sdpa = True
+        _supports_flash_attn_2 = True
 
         def __init__(self, config: RecurrentLastKVConfig) -> None:
             super().__init__()
@@ -616,6 +618,8 @@ class RecurrentLastKVPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = False
     _no_split_modules = ["RecurrentLastKVBlock"]
     _supports_cache_class = False
+    _supports_sdpa = True
+    _supports_flash_attn_2 = True
 
     def _init_weights(
         self,
@@ -925,6 +929,8 @@ class RecurrentLastKVModel(RecurrentLastKVPreTrainedModel):
 
 class RecurrentLastKVForCausalLM(RecurrentLastKVPreTrainedModel, GenerationMixin):
     _tied_weights_keys = ["lm_head.weight"]
+    _supports_sdpa = True
+    _supports_flash_attn_2 = True
 
     def __init__(self, config: RecurrentLastKVConfig) -> None:
         super().__init__(config)
