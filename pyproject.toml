@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lastkv"
-version = "0.2.0"
+version = "0.3.0"
 description = "The last layer's KV cache — PyTorch and Triton library for 1-layer shared KV cache inference and training."
 readme = "README.md"
 license = { text = "MIT" }

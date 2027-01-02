@@ -1,7 +1,13 @@
 # LastKV
 
+[![Latest Release](https://img.shields.io/github/v/release/Zefan-Cai/LastKV?label=release&color=orange)](https://github.com/Zefan-Cai/LastKV/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Hugging Face Collection](https://img.shields.io/badge/%F0%9F%A4%97%20Models-LastKV-yellow)](https://huggingface.co/collections/ZefanCai/lastkv)
+
 [Blog](https://zefancai.com/en/blog/lastkv/) ·
-[Hugging Face Models](https://huggingface.co/collections/ZefanCai/lastkv)
+[Hugging Face Models](https://huggingface.co/collections/ZefanCai/lastkv) ·
+[Releases](https://github.com/Zefan-Cai/LastKV/releases) ·
+[Changelog](CHANGELOG.md)
 
 **LastKV** is a unified PyTorch + Triton library for **1-layer shared KV cache** inference and training across three generative modalities:
 
@@ -10,6 +16,17 @@
 3. **Language & Multimodal Models (`lastkv.models.llm_base`, `lastkv.models.hf_retrofit`, `lastkv.models.qwen4`, `lastkv.integrations.vllm`)** —
    - **From-Scratch Pretraining & Inference**: `RecurrentLastKV` + `FastRecurrentLastKV` (`Split-DAG` / `Layer-Major`, packed `varlen`, `O(1)` ring-buffer decode, FSDP2 + Ulysses CP)
    - **Post-Training `N → 1L` Retrofit**: Universal HuggingFace CausalLM `retrofit_hf_causal_lm` + universal **`lastkv retrofit` CLI** (`lastkv/cli.py`, auto-detecting pure vs. Hybrid GDN/Mamba/Sliding-Window topologies) + **`LastKV-Qwen3.5-4B` (`24 GDN + 8 Full → 1L [L23]`, `-87.5%` KV)** + full `LastKV-Qwen4-Preview` (`10L → 1L` `[L27]`) Hopper SFT / Deep-Chunk KL / Same-Weight OPD-RL / White-Box Merge stack + opt-in **vLLM V1** serving plugin (`lastkv-patch-vllm`) + **SGLang RadixAttention PoC** (`lastkv.integrations.sglang`) + **Apple Silicon MLX / `llama.cpp` Engine Spec** + **Golden Parity `.safetensors` Suite**.
+
+---
+
+## What's New
+
+- **`v0.3.0` (2027-01-02)** — **Speedups, Real-World H100 Serving Benchmarks & Broad Hardware Support** ([Release Notes](https://github.com/Zefan-Cai/LastKV/releases/tag/v0.3.0) · [Changelog](CHANGELOG.md)):
+  - **Real-world multimodal/agent serving (`ninehills/llm-perf-bench` `lite5x`, `1× & 8× H100`)**: **`2.54×–3.14×`** hybrid KV pool capacity (`274K → 861K tok/GPU`), **`2.0×` higher full-SLA concurrency** (`C=16` vs `C=8`), **`2.87×` lower P95 TTFT (`5,449 → 1,899 ms`)**, **`+12.0%` throughput under KV pressure**, and **`Top-20 KL = 0.0055` / `96.32%` Top-1 agreement** ([details](benchmarks/README.md#45-real-world-heterogeneous-vlm--agent-serving-ninehillsllm-perf-bench-lite5x-1-8-h100-80gb)).
+  - **New fast kernels**: Hopper WGMMA cross-head Partial-RoPE FlashAttention (`xh_flash_attn`), recompile-free tiled LSE merge (`merge_lse_2way_tiled_diff`) & Split-DAG `sliding_1c_fullseq_attn`, and zero-copy `StaticAKVHistoryBuffer` for `LastKV-H3` video generation.
+  - **Broader hardware & engine support**: Native Apple Silicon **MLX** (`mlx.core`) execution (`PR #13` `@jlacerte`, `5/5` Golden Parity), **NVIDIA Turing (`sm_75`)** & pre-Ada FP8 fallbacks (`#9`, `#10`), native **`FP16`** paged QSA serving (`#11`), and `lastkv retrofit --out-dir` tokenizer export (`#8` `@saifctl`).
+- **`v0.2.0` (2027-01-01)** — **Zero-Tax Short Context (`S <= 2048`), H100 L2 Residency (`1.49×` faster `B=1` decode), `LastKV × MLA` (`27×–92.6×` KV), `vLLM 0.36.0` `TP > 1`, `pinned_full_kv_spans`, SGLang PoC & Golden Parity Suite** ([Release Notes](https://github.com/Zefan-Cai/LastKV/releases/tag/v0.2.0)).
+- **`v0.1.0` (2026-12-29)** — **Initial Unified Open-Source Release** across 3D NVS (`24L → 1L`), Video `LastKV-H3` (`50L → 1L`), From-Scratch Recurrent LLM, and `LastKV-Qwen4-Preview` (`10L → 1L [L27]`, `1M` BF16 on `1× H100`) ([Release Notes](https://github.com/Zefan-Cai/LastKV/releases/tag/v0.1.0)).
 
 ---
 
