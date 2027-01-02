@@ -676,6 +676,7 @@ def sliding_2zone_attn(
     if (
         _FLASH_ATTN_AVAILABLE
         and q.is_cuda
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
         and q.dtype in (torch.bfloat16, torch.float16)
     ):
         return SlidingTwoZoneFlashAttnFunc.apply(
@@ -712,6 +713,7 @@ def sliding_3zone_attn(
     if (
         _FLASH_ATTN_AVAILABLE
         and q.is_cuda
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
         and q.dtype in (torch.bfloat16, torch.float16)
     ):
         return SlidingThreeZoneFlashAttnFunc.apply(

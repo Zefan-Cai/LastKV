@@ -460,6 +460,7 @@ class Qwen3NextAttention(nn.Module):
                 tp_size=tp_size,
                 alphas_path=_resolved_ap,
                 use_kv_adapter=bool(getattr(config, "lastkv_use_kv_adapter", True)),
+                use_cross_head=bool(getattr(config, "lastkv_cross_head_adapter", False)),
             )
 
         self.q_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)

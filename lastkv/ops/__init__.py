@@ -32,6 +32,10 @@ from lastkv.ops.sliding_1c_kernels import (
     sliding_1c_varlen_attn,
     sliding_2zone_attn_v2,
 )
+from lastkv.ops.xh_flash_attn import (
+    xh4_causal_attn_with_lse,
+    xh4_causal_attn_with_lse_ref,
+)
 
 __all__ = [
     "fused_centered_rmsnorm",
@@ -59,4 +63,6 @@ __all__ = [
     "sliding_1c_varlen_attn",
     "PackedSeqMetadata",
     "chunked_linear_ce_and_logprobs",
+    "xh4_causal_attn_with_lse",
+    "xh4_causal_attn_with_lse_ref",
 ]

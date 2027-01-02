@@ -310,6 +310,11 @@ def fused_sigmoid_mul(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
     return _FusedSigmoidMulFn.apply(x, g)
 
 
+def _cuda_has_native_fp8_e4m3(dev: torch.device) -> bool:
+    """Return True iff ``dev`` is an Ada/Hopper/Blackwell (sm_89+) GPU with native Triton fp8e4nv support."""
+    return dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(dev) >= (8, 9)
+
+
 @torch.no_grad()
 def quant_fp8_per_tensor_triton(
     w_bf16: torch.Tensor,
@@ -318,10 +323,12 @@ def quant_fp8_per_tensor_triton(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-tensor E4M3 FP8 quantization matching vLLM ``fp8_per_tensor_static``.
 
-    When ``out_q`` and ``out_scale`` are supplied, writes in-place preserving ``data_ptr()``.
+    Uses the fused Triton kernel on Ada/Hopper/Blackwell (``sm_89+``) where native ``fp8e4nv`` is
+    supported, and falls back cleanly to exact PyTorch E4M3FN casting on ``sm < 89`` (e.g. Turing /
+    Ampere) and CPU. When ``out_q`` and ``out_scale`` are supplied, writes in-place preserving ``data_ptr()``.
     """
     wc = w_bf16.contiguous()
-    if not (_TRITON_AVAILABLE and wc.is_cuda):
+    if not (_TRITON_AVAILABLE and wc.is_cuda and _cuda_has_native_fp8_e4m3(wc.device)):
         wf = wc.float()
         amax = wf.abs().amax().clamp(min=1e-12)
         sc = (amax * (1.0 / 448.0)).view(1)

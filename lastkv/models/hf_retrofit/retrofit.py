@@ -884,10 +884,10 @@ class LastKVRetrofittedCausalLM(nn.Module):
         report = self.cache_memory_report(B, seq.shape[1], dtype=dtype)
         return seq, report
 
-    def export_lastkv_checkpoint(self, save_dir: str) -> str:
-        """Export backbone weights, ``lastkv_alphas.safetensors``, and relative ``lastkv_*`` config metadata."""
+    def export_lastkv_checkpoint(self, save_dir: str, tokenizer: Optional[Any] = None) -> str:
+        """Export backbone weights, optional tokenizer, ``lastkv_alphas.safetensors``, and relative ``lastkv_*`` config metadata."""
         os.makedirs(save_dir, exist_ok=True)
-        # 1. Save base HF model weights + config.json
+        # 1. Save base HF model weights + config.json (and optional tokenizer)
         if hasattr(self.base_model, "save_pretrained"):
             self.base_model.save_pretrained(save_dir, safe_serialization=True)
         else:
@@ -895,6 +895,8 @@ class LastKVRetrofittedCausalLM(nn.Module):
                 {k: v.detach().cpu().contiguous() for k, v in self.base_model.state_dict().items()},
                 os.path.join(save_dir, "model.safetensors"),
             )
+        if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+            tokenizer.save_pretrained(save_dir)
 
         # 2. Save LastKV adapters & gates into relative `lastkv_alphas.safetensors`
         alpha_sd: Dict[str, torch.Tensor] = {}

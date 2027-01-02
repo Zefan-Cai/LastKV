@@ -45,11 +45,14 @@ from lastkv.ops.lse_merge import merge_lse_2way
 from lastkv.ops.multi_zone_attn import sdpa_with_lse
 from lastkv.ops.sliding_1c_kernels import (
     _aten_bottom_right_causal_with_lse_bshd,
+    _cuda_has_sm80,
     _flex_attn_with_lse_bshd,
+    _sdpa_single_with_lse_bshd,
     chunked_linear_ce_and_logprobs,
     dispatch_single_zone_causal_attn,
     merge_lse_2way_tiled_diff,
 )
+from lastkv.ops.xh_flash_attn import xh4_causal_attn_with_lse
 
 try:
     from fla.ops.gated_delta_rule import (
@@ -80,11 +83,13 @@ class LastKVQwen3_5Config:
     sink_tokens: int = 256
     prev_chunk_mode: str = "sliding_1c"
     use_dual_subspace: bool = True
+    use_cross_head: bool = False
     dyn_rank: int = 64
     gated_dyn: bool = True
     ce_chunk_tokens: int = 2048
     gradient_checkpointing: bool = False
     use_fla_gdn: bool = True
+    detach_donor_kv: bool = False
 
     def __post_init__(self) -> None:
         if self.chunk_size <= 0:
@@ -408,6 +413,204 @@ class PartialRoPEDualSubspaceAdapter(nn.Module):
                 param.copy_(state[key].to(device=param.device, dtype=param.dtype))
 
 
+class CrossHeadPartialRoPEAdapter(nn.Module):
+    """MRoPE-equivariant Cross-Head (``H_kv * D`` = 1024-dim) DualSubspace adapter at ZERO extra KV bytes.
+
+    Reconstructs each consumer KV head from ALL ``H_kv`` donor KV heads simultaneously:
+      - RoPE ``[0 : rotary_dim]``: ``H_kv x H_kv`` complex mixing matrix ``(xh_rope_a, xh_rope_b)``
+        per frequency ``f in [0, rotary_dim/2)``, commuting identically with 1D & 3D MRoPE at any length.
+      - NoPE ``[rotary_dim : head_dim]``: full ``(H_kv * nope_dim) x (H_kv * nope_dim)`` linear map
+        ``xh_nope`` + optional bounded gated SwiGLU ``dynq`` (``[H_q, R, H_kv * nope_dim]``).
+      - Value output: single unified softmax across all ``H_kv`` donor heads produces ``o_xh``
+        ``[B, H_q, Sq, H_kv, D]``, projected by full ``(H_kv * D) x (H_kv * D)`` matrix ``xh_mv``
+        + optional bounded gated SwiGLU ``dyno`` (``[H_q, R, D]``).
+
+    At initialization: ``xh_rope_a = I``, ``xh_rope_b = 0``, ``xh_nope = I``, ``xh_mv = I``,
+    ``dynq_w2 = 0``, ``dyno_w2 = 0`` -> **exact identity transformation** at step 0!
+    """
+
+    def __init__(
+        self,
+        num_kv_heads: int,
+        num_q_heads: int,
+        head_dim: int,
+        rotary_dim: int,
+        *,
+        dyn_rank: int = 128,
+        gated_dyn: bool = True,
+    ) -> None:
+        super().__init__()
+        if num_q_heads % num_kv_heads != 0:
+            raise ValueError(f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
+        if rotary_dim % 2 != 0 or rotary_dim < 0 or rotary_dim > head_dim:
+            raise ValueError(f"Invalid rotary_dim={rotary_dim} for head_dim={head_dim}")
+
+        self.num_kv_heads = int(num_kv_heads)
+        self.num_q_heads = int(num_q_heads)
+        self.num_groups = self.num_q_heads // self.num_kv_heads
+        self.head_dim = int(head_dim)
+        self.rotary_dim = int(rotary_dim)
+        self.half_r = self.rotary_dim // 2
+        self.nope_dim = self.head_dim - self.rotary_dim
+        self.dyn_rank = int(dyn_rank)
+        self.gated_dyn = bool(gated_dyn)
+
+        if self.half_r > 0:
+            eye_h = torch.eye(self.num_kv_heads).unsqueeze(0).expand(self.half_r, -1, -1).clone()
+            self.xh_rope_a = nn.Parameter(eye_h)
+            self.xh_rope_b = nn.Parameter(torch.zeros(self.half_r, self.num_kv_heads, self.num_kv_heads))
+        else:
+            self.register_parameter("xh_rope_a", None)
+            self.register_parameter("xh_rope_b", None)
+
+        if self.nope_dim > 0:
+            self.xh_nope = nn.Parameter(torch.eye(self.num_kv_heads * self.nope_dim))
+        else:
+            self.register_parameter("xh_nope", None)
+
+        self.xh_mv = nn.Parameter(torch.eye(self.num_kv_heads * self.head_dim))
+
+        if self.dyn_rank > 0 and self.gated_dyn:
+            scale = 0.02
+            if self.nope_dim > 0:
+                self.dynq_w1 = nn.Parameter(torch.randn(self.num_q_heads, self.nope_dim, self.dyn_rank) * scale)
+                self.dynq_w3 = nn.Parameter(torch.randn(self.num_q_heads, self.nope_dim, self.dyn_rank) * scale)
+                self.dynq_w2 = nn.Parameter(
+                    torch.zeros(self.num_q_heads, self.dyn_rank, self.num_kv_heads * self.nope_dim)
+                )
+            else:
+                self.register_parameter("dynq_w1", None)
+                self.register_parameter("dynq_w3", None)
+                self.register_parameter("dynq_w2", None)
+            self.dyno_w1 = nn.Parameter(torch.randn(self.num_q_heads, self.head_dim, self.dyn_rank) * scale)
+            q_in_d = self.nope_dim if self.nope_dim > 0 else self.head_dim
+            self.dyno_wq = nn.Parameter(torch.randn(self.num_q_heads, q_in_d, self.dyn_rank) * scale)
+            self.dyno_w2 = nn.Parameter(torch.zeros(self.num_q_heads, self.dyn_rank, self.head_dim))
+        else:
+            for nm in ("dynq_w1", "dynq_w3", "dynq_w2", "dyno_w1", "dyno_wq", "dyno_w2"):
+                self.register_parameter(nm, None)
+
+    @staticmethod
+    def _rms_norm_last(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
+
+    def project_query_xh(self, q_bhsd: torch.Tensor) -> torch.Tensor:
+        """Transform ``q [B, H_q, Sq, D]`` into MRoPE-equivariant ``q_xh [B, H_q, Sq, H_kv, D]``."""
+        B, H_q, Sq, D = q_bhsd.shape
+        H_kv = self.num_kv_heads
+        G = self.num_groups
+        dtype = q_bhsd.dtype
+        parts: List[torch.Tensor] = []
+
+        if self.half_r > 0:
+            q_g = q_bhsd.view(B, H_kv, G, Sq, D)
+            q0 = q_g[..., : self.half_r].float()
+            q1 = q_g[..., self.half_r : self.rotary_dim].float()
+            a = self.xh_rope_a.float()  # [half_r, H_don, H_cons]
+            b = self.xh_rope_b.float()
+            r0 = (torch.einsum("bcgtf,fdc->bcgtdf", q0, a) + torch.einsum("bcgtf,fdc->bcgtdf", q1, b)).to(dtype)
+            r1 = (-torch.einsum("bcgtf,fdc->bcgtdf", q0, b) + torch.einsum("bcgtf,fdc->bcgtdf", q1, a)).to(dtype)
+            parts.append(r0.reshape(B, H_q, Sq, H_kv, self.half_r))
+            parts.append(r1.reshape(B, H_q, Sq, H_kv, self.half_r))
+
+        if self.nope_dim > 0:
+            qn = q_bhsd[..., self.rotary_dim :]  # [B, H_q, Sq, nope_dim]
+            qn_c = (
+                qn.view(B, H_kv, G, Sq, self.nope_dim)
+                .permute(1, 0, 2, 3, 4)
+                .reshape(H_kv, B * G * Sq, self.nope_dim)
+            )
+            w_q = self.xh_nope.to(dtype).view(H_kv * self.nope_dim, H_kv, self.nope_dim).permute(1, 2, 0).contiguous()
+            qp_flat = (
+                torch.bmm(qn_c, w_q)
+                .view(H_kv, B, G, Sq, H_kv * self.nope_dim)
+                .permute(1, 0, 2, 3, 4)
+                .reshape(B, H_q, Sq, H_kv * self.nope_dim)
+            )
+            if self.dynq_w2 is not None:
+                qn_u = self._rms_norm_last(qn).permute(1, 0, 2, 3).reshape(H_q, B * Sq, self.nope_dim)
+                h1 = torch.bmm(qn_u, self.dynq_w1.to(dtype))
+                h3 = torch.bmm(qn_u, self.dynq_w3.to(dtype))
+                dq = (
+                    torch.bmm(F.silu(h1) * h3, self.dynq_w2.to(dtype))
+                    .view(H_q, B, Sq, H_kv * self.nope_dim)
+                    .permute(1, 0, 2, 3)
+                )
+                rms = torch.sqrt(qp_flat.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                qp_flat = qp_flat + (torch.tanh(dq.float()) * rms).to(dtype)
+            parts.append(qp_flat.view(B, H_q, Sq, H_kv, self.nope_dim))
+
+        return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+
+    def project_donor_output_xh(
+        self,
+        o_xh: torch.Tensor,
+        q_raw_bhsd: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Transform cross-head donor output ``o_xh [B, H_q, Sq, H_kv, D]`` -> ``[B, H_q, Sq, D]``."""
+        B, H_q, Sq, H_kv, D = o_xh.shape
+        G = self.num_groups
+        dtype = o_xh.dtype
+        o_c = (
+            o_xh.view(B, H_kv, G, Sq, H_kv * D)
+            .permute(1, 0, 2, 3, 4)
+            .reshape(H_kv, B * G * Sq, H_kv * D)
+        )
+        w_v = self.xh_mv.to(dtype).view(H_kv * D, H_kv, D).permute(1, 0, 2).contiguous()
+        out = (
+            torch.bmm(o_c, w_v)
+            .view(H_kv, B, G, Sq, D)
+            .permute(1, 0, 2, 3, 4)
+            .reshape(B, H_q, Sq, D)
+        )
+        if self.dyno_w2 is not None:
+            on_u = self._rms_norm_last(out).permute(1, 0, 2, 3).reshape(H_q, B * Sq, D)
+            q_src = q_raw_bhsd if q_raw_bhsd is not None else out
+            if self.nope_dim > 0 and q_src.shape[-1] == D:
+                q_src = q_src[..., self.rotary_dim :]
+            qn_u = self._rms_norm_last(q_src).permute(1, 0, 2, 3).reshape(H_q, B * Sq, q_src.shape[-1])
+            g1 = torch.bmm(on_u, self.dyno_w1.to(dtype))
+            gq = torch.bmm(qn_u, self.dyno_wq.to(dtype))
+            do = torch.bmm(F.silu(g1) * gq, self.dyno_w2.to(dtype)).view(H_q, B, Sq, D).permute(1, 0, 2, 3)
+            rms = torch.sqrt(out.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            out = out + (torch.tanh(do.float()) * rms).to(dtype)
+        return out
+
+    def export_state(self, prefix: str = "") -> Dict[str, torch.Tensor]:
+        p = f"{prefix}." if prefix else ""
+        out: Dict[str, torch.Tensor] = {}
+        for nm in ("xh_rope_a", "xh_rope_b", "xh_nope", "xh_mv"):
+            param = getattr(self, nm, None)
+            if param is not None:
+                out[f"{p}{nm}"] = param.detach().float().cpu().contiguous()
+        for nm in ("dynq_w1", "dynq_w3", "dynq_w2", "dyno_w1", "dyno_wq", "dyno_w2"):
+            param = getattr(self, nm, None)
+            if param is not None:
+                out[f"{p}{nm}"] = param.detach().bfloat16().cpu().contiguous()
+        return out
+
+    @torch.no_grad()
+    def load_exported_state(self, state: Dict[str, torch.Tensor], prefix: str = "") -> None:
+        p = f"{prefix}." if prefix else ""
+        for nm in (
+            "xh_rope_a",
+            "xh_rope_b",
+            "xh_nope",
+            "xh_mv",
+            "dynq_w1",
+            "dynq_w3",
+            "dynq_w2",
+            "dyno_w1",
+            "dyno_wq",
+            "dyno_w2",
+        ):
+            param = getattr(self, nm, None)
+            key = f"{p}{nm}"
+            if param is not None and key in state:
+                param.copy_(state[key].to(device=param.device, dtype=param.dtype))
+
+
 def _unwrap_qwen3_5_text(base_model: nn.Module) -> Tuple[nn.Module, Any, Optional[nn.Module]]:
     """Return ``(text_model, text_config, lm_head)`` for Qwen3_5ForCausalLM or Qwen3_5ForConditionalGeneration."""
     lm_head = getattr(base_model, "lm_head", None)
@@ -433,7 +636,7 @@ def _fast_causal_with_lse_bhsd(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """O(S)-memory bottom-right causal attention returning ``(O [B,H,Q,D], LSE [B,H,Q] fp32)``."""
     scale = (q_bhsd.size(-1) ** -0.5) if softmax_scale is None else float(softmax_scale)
-    if q_bhsd.is_cuda and q_bhsd.dtype in (torch.bfloat16, torch.float16) and q_bhsd.size(2) >= 16:
+    if q_bhsd.is_cuda and _cuda_has_sm80(q_bhsd.device) and q_bhsd.dtype in (torch.bfloat16, torch.float16) and q_bhsd.size(2) >= 16:
         q_bshd = q_bhsd.transpose(1, 2).contiguous()
         k_bshd = k_bhsd.transpose(1, 2).contiguous()
         v_bshd = v_bhsd.transpose(1, 2).contiguous()
@@ -443,6 +646,17 @@ def _fast_causal_with_lse_bhsd(
         if k_bshd.size(1) >= q_bshd.size(1):
             o_bshd, lse = _aten_bottom_right_causal_with_lse_bshd(q_bshd, k_bshd, v_bshd, softmax_scale=scale)
             return o_bshd.transpose(1, 2).contiguous(), lse
+
+    # Tiled exact fallback for pre-Ampere GPUs (e.g. Turing sm_75) and long CPU sequences
+    if q_bhsd.size(2) >= 16 and k_bhsd.size(2) >= q_bhsd.size(2):
+        o_bshd, lse = _sdpa_single_with_lse_bshd(
+            q_bhsd.transpose(1, 2).contiguous(),
+            k_bhsd.transpose(1, 2).contiguous(),
+            v_bhsd.transpose(1, 2).contiguous(),
+            window_size=window_size,
+            softmax_scale=scale,
+        )
+        return o_bshd.transpose(1, 2).contiguous(), lse
 
     # Exact fallback (CPU or tiny decode Sq < 16)
     Q, Sk = q_bhsd.size(2), k_bhsd.size(2)
@@ -520,9 +734,10 @@ class LastKVQwen3_5Model(nn.Module):
 
         self.adapters = nn.ModuleDict()
         ref_param = next(base_model.parameters())
+        adapter_cls = CrossHeadPartialRoPEAdapter if retrofit_config.use_cross_head else PartialRoPEDualSubspaceAdapter
         for l_idx in sorted(self.consumer_to_donor.keys()):
             if retrofit_config.use_dual_subspace:
-                self.adapters[str(l_idx)] = PartialRoPEDualSubspaceAdapter(
+                self.adapters[str(l_idx)] = adapter_cls(
                     num_kv_heads=self.num_kv_heads,
                     num_q_heads=self.num_q_heads,
                     head_dim=self.head_dim,
@@ -837,7 +1052,8 @@ class LastKVQwen3_5Model(nn.Module):
         """Exact disjoint 3-zone sliding_1c attention: Local Own (<=C) + Sink/Pinned Own + Far Donor."""
         Q = q.size(2)
         C = self.retrofit_config.chunk_size
-        q_tile = getattr(self, "_attn_query_tile", 16384)
+        default_q_tile = 8192 if self.retrofit_config.use_cross_head else 16384
+        q_tile = getattr(self, "_attn_query_tile", default_q_tile)
         # In trailing Split-DAG (k_loc spans [0 .. c_start + Q)), tile long Q to bound adapter/attention VRAM O(q_tile)
         if Q > q_tile and c_start >= C and k_loc.size(2) == c_start + Q:
             do_ckpt = (
@@ -953,30 +1169,44 @@ class LastKVQwen3_5Model(nn.Module):
         if max_need <= 0:
             return o_own
 
-        k_d = k_d_all[:, :, :max_need, :]
-        v_d = v_d_all[:, :, :max_need, :]
-        q_past = adapter.project_query(q_act_raw) if adapter is not None else q_act_raw
-        has_excl = donor_excluded_mask is not None and bool(donor_excluded_mask[sink : sink + max_need].any().item())
-
-        if (not has_excl) and max_need >= q_act_len and (p0 + q_act_len - C - sink) == max_need:
-            # Exact O(S) bottom-right causal FlashAttention (works for BOTH chunked & full-seq trailing layers up to 128K+!)
-            o_don, lse_don = _fast_causal_with_lse_bhsd(
-                q_past, k_d, v_d, window_size=None, softmax_scale=self.scaling
+        if isinstance(adapter, CrossHeadPartialRoPEAdapter):
+            q_xh = adapter.project_query_xh(q_act_raw)
+            o_xh, lse_don = xh4_causal_attn_with_lse(
+                q_xh,
+                k_don[:, :, : sink + max_need, :],
+                v_don[:, :, : sink + max_need, :],
+                c_start=p0,
+                chunk_size=C,
+                sink_tokens=sink,
+                softmax_scale=self.scaling,
+                donor_excluded_mask=donor_excluded_mask,
             )
+            o_don = adapter.project_donor_output_xh(o_xh, q_raw_bhsd=q_act_raw)
         else:
-            q_abs = torch.arange(p0, p0 + q_act_len, device=dev).unsqueeze(1)
-            d_abs = torch.arange(sink, sink + max_need, device=dev).unsqueeze(0)
-            don_mask = d_abs <= (q_abs - C)
-            if has_excl and donor_excluded_mask is not None:
-                don_mask = don_mask & (~donor_excluded_mask[sink : sink + max_need].to(dev).unsqueeze(0))
-            if not don_mask.any():
-                return o_own
-            o_don, lse_don = sdpa_with_lse(
-                q_past, k_d, v_d, attn_mask=don_mask, is_causal=False, softmax_scale=self.scaling
-            )
+            k_d = k_d_all[:, :, :max_need, :]
+            v_d = v_d_all[:, :, :max_need, :]
+            q_past = adapter.project_query(q_act_raw) if adapter is not None else q_act_raw
+            has_excl = donor_excluded_mask is not None and bool(donor_excluded_mask[sink : sink + max_need].any().item())
 
-        if adapter is not None:
-            o_don = adapter.project_donor_output(o_don, q_raw_bhsd=q_act_raw)
+            if (not has_excl) and max_need >= q_act_len and (p0 + q_act_len - C - sink) == max_need:
+                # Exact O(S) bottom-right causal FlashAttention (works for BOTH chunked & full-seq trailing layers up to 128K+!)
+                o_don, lse_don = _fast_causal_with_lse_bhsd(
+                    q_past, k_d, v_d, window_size=None, softmax_scale=self.scaling
+                )
+            else:
+                q_abs = torch.arange(p0, p0 + q_act_len, device=dev).unsqueeze(1)
+                d_abs = torch.arange(sink, sink + max_need, device=dev).unsqueeze(0)
+                don_mask = d_abs <= (q_abs - C)
+                if has_excl and donor_excluded_mask is not None:
+                    don_mask = don_mask & (~donor_excluded_mask[sink : sink + max_need].to(dev).unsqueeze(0))
+                if not don_mask.any():
+                    return o_own
+                o_don, lse_don = sdpa_with_lse(
+                    q_past, k_d, v_d, attn_mask=don_mask, is_causal=False, softmax_scale=self.scaling
+                )
+
+            if adapter is not None:
+                o_don = adapter.project_donor_output(o_don, q_raw_bhsd=q_act_raw)
 
         if q_skip == 0:
             o_tot, _ = _merge_lse_bhsd(o_own, lse_own, o_don, lse_don)
@@ -1149,13 +1379,17 @@ class LastKVQwen3_5Model(nn.Module):
 
                 # Full-attention layer (either donor or consumer)
                 if l_idx in self.donor_set:
-                    k_prev_d = torch.cat([x[0] for x in donor_hist[l_idx]], dim=2) if donor_hist[l_idx] else None
-                    v_prev_d = torch.cat([x[1] for x in donor_hist[l_idx]], dim=2) if donor_hist[l_idx] else None
+                    d_prev_k = tuple(x[0] for x in donor_hist[l_idx])
+                    d_prev_v = tuple(x[1] for x in donor_hist[l_idx])
+                    n_dprev = len(d_prev_k)
 
-                    def _donor_fn(h, kpd, vpd, _layer=layer, _cc=cos_c, _sc=sin_c):
+                    def _donor_fn(h, *flat_d_kv, _layer=layer, _cc=cos_c, _sc=sin_c, _ndp=n_dprev):
                         q_l, kc_l, vc_l, g_l = self._project_full_attn(_layer.self_attn, _layer.input_layernorm(h), _cc, _sc)
-                        k_all = torch.cat([kpd, kc_l], dim=2) if kpd is not None else kc_l
-                        v_all = torch.cat([vpd, vc_l], dim=2) if vpd is not None else vc_l
+                        if _ndp > 0:
+                            k_all = torch.cat([*flat_d_kv[:_ndp], kc_l], dim=2)
+                            v_all = torch.cat([*flat_d_kv[_ndp:], vc_l], dim=2)
+                        else:
+                            k_all, v_all = kc_l, vc_l
                         ao_bshd = dispatch_single_zone_causal_attn(
                             q_l.transpose(1, 2).contiguous(),
                             k_all.transpose(1, 2).contiguous(),
@@ -1166,9 +1400,9 @@ class LastKVQwen3_5Model(nn.Module):
                         return self._finish_full_layer(_layer, h, ao_bshd.transpose(1, 2), g_l), kc_l, vc_l
 
                     if use_ckpt:
-                        h_chunk, k_curr, v_curr = torch_checkpoint(_donor_fn, h_chunk, k_prev_d, v_prev_d, use_reentrant=False)
+                        h_chunk, k_curr, v_curr = torch_checkpoint(_donor_fn, h_chunk, *d_prev_k, *d_prev_v, use_reentrant=False)
                     else:
-                        h_chunk, k_curr, v_curr = _donor_fn(h_chunk, k_prev_d, v_prev_d)
+                        h_chunk, k_curr, v_curr = _donor_fn(h_chunk, *d_prev_k, *d_prev_v)
                     donor_hist[l_idx].append((k_curr, v_curr))
                 else:
                     d_id = self.consumer_to_donor[l_idx]
@@ -1235,6 +1469,9 @@ class LastKVQwen3_5Model(nn.Module):
                         else:
                             kdc = torch.cat(flat_kv[:_ndc], dim=2) if _ndc > 0 else None
                             vdc = torch.cat(flat_kv[_ndc : 2 * _ndc], dim=2) if _ndc > 0 else None
+                            if self.retrofit_config.detach_donor_kv and kdc is not None and vdc is not None:
+                                kdc = kdc.detach()
+                                vdc = vdc.detach()
                             k_loc = torch.cat([pkp, kc_l], dim=2)
                             v_loc = torch.cat([pvp, vc_l], dim=2)
                             if _lam <= 0.0:
@@ -1357,11 +1594,30 @@ class LastKVQwen3_5Model(nn.Module):
                 layer = self.text_model.layers[l_idx]
                 if self.layer_types[l_idx] == "linear_attention":
                     if use_sub_tile_ckpt:
-                        gout = torch_checkpoint(
-                            lambda h, _l=layer: self._run_gdn(_l.linear_attn, _l.input_layernorm(h), return_state=False)[0],
-                            hidden_mid,
-                            use_reentrant=False,
-                        )
+                        gdn_tile = getattr(self, "_gdn_split_dag_tile", 32768)
+                        if S > gdn_tile:
+                            g_parts: List[torch.Tensor] = []
+                            cs_seg: Optional[torch.Tensor] = None
+                            rs_seg: Optional[torch.Tensor] = None
+                            for gs in range(0, S, gdn_tile):
+                                ge = min(gs + gdn_tile, S)
+                                need_st = ge < S
+
+                                def _gdn_seg_fn(hs, cs_in, rs_in, _l=layer, _ns=need_st):
+                                    return self._run_gdn(_l.linear_attn, _l.input_layernorm(hs), cs_in, rs_in, return_state=_ns)
+
+                                go_s, cs_seg, rs_seg = torch_checkpoint(
+                                    _gdn_seg_fn, hidden_mid[:, gs:ge, :], cs_seg, rs_seg, use_reentrant=False
+                                )
+                                g_parts.append(go_s)
+                            gout = torch.cat(g_parts, dim=1)
+                            del g_parts
+                        else:
+                            gout = torch_checkpoint(
+                                lambda h, _l=layer: self._run_gdn(_l.linear_attn, _l.input_layernorm(h), return_state=False)[0],
+                                hidden_mid,
+                                use_reentrant=False,
+                            )
                         hidden_mid = self._finish_gdn_layer(layer, hidden_mid, gout, tile_ckpt=True)
                     else:
                         def _tr_gdn(h, _layer=layer):
@@ -1374,6 +1630,9 @@ class LastKVQwen3_5Model(nn.Module):
                 else:
                     d_id = self.consumer_to_donor[l_idx]
                     k_don_full, v_don_full = donor_kv_full[d_id]
+                    if self.retrofit_config.detach_donor_kv:
+                        k_don_full = k_don_full.detach()
+                        v_don_full = v_don_full.detach()
                     adapter = self.adapters[str(l_idx)] if str(l_idx) in self.adapters else None
                     lam_l = float((anneal_lambda_map or {}).get(l_idx, 1.0))
                     t_ao_tr = t_attn_map.get(l_idx) if (lam_l > 0.0 and deep_start < S) else None
@@ -1751,6 +2010,7 @@ class LastKVQwen3_5Model(nn.Module):
             "lastkv_donor_layers": list(self.donor_layers),
             "lastkv_consumer_to_donor": {str(k): int(v) for k, v in self.consumer_to_donor.items()},
             "lastkv_use_kv_adapter": bool(self.retrofit_config.use_dual_subspace),
+            "lastkv_cross_head_adapter": bool(self.retrofit_config.use_cross_head),
             "lastkv_use_partial_rope_adapter": True,
             "lastkv_rotary_dim": int(self.rotary_dim),
             "lastkv_use_dyn_adapter": bool(self.retrofit_config.dyn_rank > 0),
@@ -1808,6 +2068,7 @@ def load_lastkv_qwen3_5(
         sink_tokens=int(meta.get("lastkv_sink_tokens", 256)),
         prev_chunk_mode=str(meta.get("lastkv_prev_chunk_mode", "sliding_1c")),
         use_dual_subspace=bool(meta.get("lastkv_use_kv_adapter", True)),
+        use_cross_head=bool(meta.get("lastkv_cross_head_adapter", False)),
         dyn_rank=int(meta.get("lastkv_dyn_rank", 64)),
         gated_dyn=bool(meta.get("lastkv_gated_dyn", True)),
     )

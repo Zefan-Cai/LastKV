@@ -283,7 +283,28 @@ def _configure_param_groups(
         else:
             mkmv_params.append(p)
 
-    if stage in ("joint", "longcal"):
+    if stage == "bus_only":
+        for l_idx in model.donor_layers:
+            layer = model.text_model.layers[l_idx]
+            for sn, p in layer.self_attn.named_parameters():
+                if any(k in sn for k in ("k_proj", "v_proj", "k_norm")):
+                    p.requires_grad_(True)
+                    donor_write_params.append(p)
+    elif stage == "attn_bus":
+        if donor_write_lr is None or float(donor_write_lr) > 0.0:
+            for l_idx in model.donor_layers:
+                layer = model.text_model.layers[l_idx]
+                for sn, p in layer.self_attn.named_parameters():
+                    if any(k in sn for k in ("k_proj", "v_proj", "k_norm")):
+                        p.requires_grad_(True)
+                        donor_write_params.append(p)
+        for l_idx in sorted(model.consumer_to_donor.keys()):
+            layer = model.text_model.layers[l_idx]
+            for sn, p in layer.self_attn.named_parameters():
+                if any(k in sn for k in ("q_proj", "q_norm", "o_proj")):
+                    p.requires_grad_(True)
+                    full_attn_params.append(p)
+    elif stage in ("joint", "longcal"):
         for l_idx, layer in enumerate(model.text_model.layers):
             if model.layer_types[l_idx] == "full_attention":
                 for sn, p in layer.self_attn.named_parameters():
@@ -310,25 +331,25 @@ def _configure_param_groups(
         if p.requires_grad and (".visual." in n or "embed_tokens" in n or "lm_head" in n):
             raise AssertionError(f"Frozen module leaked requires_grad=True: {n}")
 
-    eff_mkmv_lr = float(mkmv_lr) if mkmv_lr is not None else float(lr * (adapter_lr_mult if stage != "adapters" else 1.0))
+    eff_mkmv_lr = float(mkmv_lr) if mkmv_lr is not None else float(lr * (adapter_lr_mult if stage not in ("adapters", "bus_only", "attn_bus") else 1.0))
     eff_dyn_lr = float(dyn_lr) if dyn_lr is not None else eff_mkmv_lr * 0.5
     eff_dw_lr = float(donor_write_lr) if donor_write_lr is not None else float(lr)
     eff_gdn_lr = float(gdn_lr) if gdn_lr is not None else float(lr)
 
     groups: List[Dict[str, Any]] = []
     if mkmv_params:
-        groups.append({"params": mkmv_params, "lr": eff_mkmv_lr, "weight_decay": 0.01, "name": "mkmv"})
+        groups.append({"params": mkmv_params, "lr": eff_mkmv_lr, "weight_decay": 0.0, "name": "mkmv"})
     if dyn_params:
         groups.append({"params": dyn_params, "lr": eff_dyn_lr, "weight_decay": 0.01, "name": "dyn_adapter"})
     if donor_write_params:
-        groups.append({"params": donor_write_params, "lr": eff_dw_lr, "weight_decay": 0.01, "name": "donor_write_bus"})
+        groups.append({"params": donor_write_params, "lr": eff_dw_lr, "weight_decay": 0.0, "name": "donor_write_bus"})
     if full_attn_params:
-        groups.append({"params": full_attn_params, "lr": float(lr), "weight_decay": 0.01, "name": "full_attn"})
+        groups.append({"params": full_attn_params, "lr": float(lr), "weight_decay": 0.0, "name": "full_attn"})
     if gdn_params:
-        groups.append({"params": gdn_params, "lr": eff_gdn_lr, "weight_decay": 0.01, "name": "gdn_attn"})
+        groups.append({"params": gdn_params, "lr": eff_gdn_lr, "weight_decay": 0.0, "name": "gdn_attn"})
     if mlp_params:
         eff_mlp_lr = float(mlp_lr) if mlp_lr is not None else float(lr) * 0.5
-        groups.append({"params": mlp_params, "lr": eff_mlp_lr, "weight_decay": 0.01, "name": "mlp"})
+        groups.append({"params": mlp_params, "lr": eff_mlp_lr, "weight_decay": 0.0, "name": "mlp"})
 
     counts = {g["name"]: sum(p.numel() for p in g["params"]) for g in groups}
     n_train = sum(counts.values())
@@ -381,6 +402,8 @@ class MultiSourceLongDataStreamer:
         self._general_buf: List[int] = []
         self._im_start_id = self._safe_tok_id("<|im_start|>", 248045)
         self._im_end_id = self._safe_tok_id("<|im_end|>", 248046)
+        self._think_start_id = self._safe_tok_id("<think>", 248068)
+        self._think_end_id = self._safe_tok_id("</think>", 248069)
         asst_ids = self.tok.encode("assistant", add_special_tokens=False)
         self._asst_id = int(asst_ids[0]) if asst_ids else 77091
 
@@ -483,39 +506,123 @@ class MultiSourceLongDataStreamer:
             del self._general_buf[:take]
         return out[:target_len]
 
-    def _assistant_token_weights(self, ids: List[int], ctx_weight: float) -> List[float]:
-        """Weight assistant tokens 1.0 and tool/user/stdout context tokens ``ctx_weight``."""
+    def _assistant_token_weights_and_ce(
+        self,
+        ids: List[int],
+        ctx_weight: float,
+        *,
+        asst_weight: float = 1.0,
+        think_boost_tokens: int = 0,
+        think_boost_weight: float = 8.0,
+        answer_boost_weight: float = 1.0,
+        onpolicy_answer_ce: bool = False,
+    ) -> Tuple[List[float], List[float]]:
+        """Weight assistant tokens, opening ``<think>`` tokens, and ``</think>`` + final answer tokens.
+
+        When ``onpolicy_answer_ce=True``, returns a CE mask that is ``1.0`` strictly on
+        ``[</think> .. <|im_end|>]`` inside assistant turns that opened ``<think>``, and ``0.0``
+        everywhere else (including inside ``<think>`` reasoning body, which stays 100% pure Forward KL).
+        """
         n = len(ids)
         w = [float(ctx_weight)] * n
+        ce = [0.0] * n
         in_asst = False
+        asst_tok_pos = 0
+        seen_think_start = False
+        after_think_end = False
+        eff_ans_w = max(float(asst_weight), float(answer_boost_weight))
         i = 0
         while i < n:
-            if ids[i] == self._im_start_id:
+            tok_i = ids[i]
+            if tok_i == self._im_start_id:
                 in_asst = (i + 1 < n and ids[i + 1] == self._asst_id)
+                asst_tok_pos = 0
+                seen_think_start = False
+                after_think_end = False
             if in_asst:
-                w[i] = 1.0
-            if ids[i] == self._im_end_id:
+                if tok_i == self._think_start_id:
+                    seen_think_start = True
+                if tok_i == self._think_end_id:
+                    after_think_end = True
+                if asst_tok_pos < 2:
+                    w[i] = float(ctx_weight)
+                elif after_think_end:
+                    w[i] = eff_ans_w
+                    if onpolicy_answer_ce and seen_think_start:
+                        ce[i] = 1.0
+                elif think_boost_tokens > 0 and 2 <= asst_tok_pos < 2 + think_boost_tokens:
+                    w[i] = float(think_boost_weight)
+                else:
+                    w[i] = float(asst_weight)
+                asst_tok_pos += 1
+            if tok_i == self._im_end_id:
                 in_asst = False
+                seen_think_start = False
+                after_think_end = False
             i += 1
         # Target at t+1 determines weight for logit at t
         w_next = w[1:]
-        if sum(1 for x in w_next if x > 0.5) < 64:
-            return [1.0] * (n - 1)
+        ce_next = ce[1:]
+        if sum(1 for x in w_next if x > float(ctx_weight) + 1e-6) < 32:
+            return [1.0] * (n - 1), [0.0] * (n - 1)
+        return w_next, ce_next
+
+    def _assistant_token_weights(
+        self,
+        ids: List[int],
+        ctx_weight: float,
+        *,
+        asst_weight: float = 1.0,
+        think_boost_tokens: int = 0,
+        think_boost_weight: float = 8.0,
+        answer_boost_weight: float = 1.0,
+    ) -> List[float]:
+        w_next, _ = self._assistant_token_weights_and_ce(
+            ids,
+            ctx_weight,
+            asst_weight=asst_weight,
+            think_boost_tokens=think_boost_tokens,
+            think_boost_weight=think_boost_weight,
+            answer_boost_weight=answer_boost_weight,
+            onpolicy_answer_ce=False,
+        )
         return w_next
+
+    def _slice_preserve_head_and_asst_tail(self, ids: List[int], max_len: int) -> List[int]:
+        """Middle-truncate long conversations while preserving sink head [0..1024) and final assistant turn."""
+        if len(ids) <= max_len:
+            return ids
+        last_asst = -1
+        for j in range(len(ids) - 2, -1, -1):
+            if ids[j] == self._im_start_id and ids[j + 1] == self._asst_id:
+                last_asst = j
+                break
+        if last_asst > 0:
+            tail_len = len(ids) - last_asst
+            if tail_len < max_len - 2048:
+                ctx_budget = max_len - tail_len
+                head_budget = max(1024, ctx_budget // 2)
+                tail_ctx_budget = ctx_budget - head_budget
+                if head_budget + tail_ctx_budget <= last_asst:
+                    return ids[:head_budget] + ids[last_asst - tail_ctx_budget : last_asst] + ids[last_asst:]
+        return ids[-max_len:]
 
     def _sample_pure_donor_recall(
         self,
         sink_tokens: int,
         chunk_size: int,
         recall_weight: float,
+        *,
+        think_boost_tokens: int = 0,
+        think_boost_weight: float = 8.0,
     ) -> Tuple[List[int], List[float], List[float], str]:
-        """Synthesize 6-task RULER + dynamic tool-schema pure-donor recall (50% non-thinking, 50% bounded-thinking)."""
+        """Synthesize 6-task RULER + dynamic tool-schema pure-donor recall (100% bounded-thinking when think_boost_tokens > 0)."""
         L = self.seq_len
         base_ids = self._fill_general_ids(L)
         lo = sink_tokens + 64
         hi = max(lo + 512, L - chunk_size - 512)
         mode = self.rng.random()
-        use_think = self.rng.random() < 0.50
+        use_think = (self.rng.random() < 0.50)
 
         if mode < 0.28:
             # Mode A: Multi-Key / Multi-Query NIAH (14 needles including decoys across full donor depth)
@@ -547,9 +654,10 @@ class MultiSourceLongDataStreamer:
                 think_body = "Locate each requested key: " + "; ".join(f"{t}={v}" for t, v, _ in ask_order) + "."
             th = f"<think>\n{think_body}\n</think>\n" if use_think else "<think>\n</think>\n"
             q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
-            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
-            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            th_ids = self.tok.encode(th, add_special_tokens=False)
+            ans_payload_ids = self.tok.encode(f"{ans_final}<|im_end|>\n", add_special_tokens=False)
+            a_ids = th_ids + ans_payload_ids
             tail = q_ids + a_ids
             seq = list(base_ids[: max(L - len(tail), 1)])
             for ni, (_, _, snip) in enumerate(needles):
@@ -570,9 +678,10 @@ class MultiSourceLongDataStreamer:
             ans_final = ", ".join(vals)
             th = f"<think>\nCollect all four numbers for {key_name}: {ans_final}.\n</think>\n" if use_think else "<think>\n</think>\n"
             q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
-            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
-            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            th_ids = self.tok.encode(th, add_special_tokens=False)
+            ans_payload_ids = self.tok.encode(f"{ans_final}<|im_end|>\n", add_special_tokens=False)
+            a_ids = th_ids + ans_payload_ids
             tail = q_ids + a_ids
             seq = list(base_ids[: max(L - len(tail), 1)])
             for si, snip in enumerate(snips):
@@ -613,9 +722,10 @@ class MultiSourceLongDataStreamer:
                 if use_think else "<think>\n</think>\n"
             )
             q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
-            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
-            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            th_ids = self.tok.encode(th, add_special_tokens=False)
+            ans_payload_ids = self.tok.encode(f"{ans_final}<|im_end|>\n", add_special_tokens=False)
+            a_ids = th_ids + ans_payload_ids
             tail = q_ids + a_ids
             seq = list(base_ids[: max(L - len(tail), 1)])
             for ei, snip in enumerate(events):
@@ -642,9 +752,10 @@ class MultiSourceLongDataStreamer:
             ans_final = ", ".join(targets)
             th = f"<think>\nMost frequent marker words are {ans_final}.\n</think>\n" if use_think else "<think>\n</think>\n"
             q_str = f"\n<|im_start|>user\n{q_body}<|im_end|>\n<|im_start|>assistant\n"
-            a_str = f"{th}{ans_final}<|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
-            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            th_ids = self.tok.encode(th, add_special_tokens=False)
+            ans_payload_ids = self.tok.encode(f"{ans_final}<|im_end|>\n", add_special_tokens=False)
+            a_ids = th_ids + ans_payload_ids
             tail = q_ids + a_ids
             seq = list(base_ids[: max(L - len(tail), 1)])
             for oi, w_str in enumerate(occs):
@@ -683,9 +794,13 @@ class MultiSourceLongDataStreamer:
                 f"<|im_start|>assistant\n"
             )
             th = f"<think>\nInvoke {t_name} with {arg1}={v1}, {arg2}={v2}.\n</think>\n" if use_think else "<think>\n</think>\n"
-            a_str = f"{th}<tool_call>\n{json.dumps({'name': t_name, 'arguments': {arg1: v1, arg2: v2}})}\n</tool_call><|im_end|>\n"
             q_ids = self.tok.encode(q_str, add_special_tokens=False)
-            a_ids = self.tok.encode(a_str, add_special_tokens=False)
+            th_ids = self.tok.encode(th, add_special_tokens=False)
+            ans_payload_ids = self.tok.encode(
+                f"<tool_call>\n{json.dumps({'name': t_name, 'arguments': {arg1: v1, arg2: v2}})}\n</tool_call><|im_end|>\n",
+                add_special_tokens=False,
+            )
+            a_ids = th_ids + ans_payload_ids
             tail = q_ids + a_ids
             seq = list(base_ids[: max(L - len(tail), 1)])
             ins = self.tok.encode(schema_snip, add_special_tokens=False)
@@ -697,10 +812,14 @@ class MultiSourceLongDataStreamer:
         seq = (seq + tail)[:L]
         if len(seq) < L:
             seq.extend([self.eos_id] * (L - len(seq)))
-        kl_w = [0.15] * (L - 1)
+        kl_w = [0.50] * (L - 1)
         ce_w = [0.0] * (L - 1)
-        ans_start = max(len(seq) - len(a_ids) - 1, 0)
-        for idx in range(ans_start, L - 1):
+        th_start = max(len(seq) - len(a_ids) - 1, 0)
+        payload_start = max(len(seq) - len(ans_payload_ids) - 1, th_start)
+        th_kl_w = float(think_boost_weight) if think_boost_tokens > 0 else 1.0
+        for idx in range(th_start, payload_start):
+            kl_w[idx] = th_kl_w
+        for idx in range(payload_start, L - 1):
             kl_w[idx] = float(recall_weight)
             ce_w[idx] = 1.0
         return seq, kl_w, ce_w, tag_name
@@ -715,9 +834,22 @@ class MultiSourceLongDataStreamer:
         recall_weight: float = 6.0,
         agentic_ratio: float = 0.40,
         ctx_weight: float = 0.15,
+        asst_think_weight: float = 3.0,
+        think_boost_tokens: int = 0,
+        think_boost_weight: float = 8.0,
+        answer_boost_weight: float = 1.0,
+        rcl_only_ce: bool = False,
+        onpolicy_answer_ce: bool = False,
+        single_turn_long_agt: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], str]:
         if recall_mix_ratio > 0.0 and self.rng.random() < recall_mix_ratio:
-            seq, kl_w, ce_w, tag = self._sample_pure_donor_recall(sink_tokens, chunk_size, recall_weight)
+            seq, kl_w, ce_w, tag = self._sample_pure_donor_recall(
+                sink_tokens,
+                chunk_size,
+                recall_weight,
+                think_boost_tokens=think_boost_tokens,
+                think_boost_weight=think_boost_weight,
+            )
             return (
                 torch.tensor([seq], dtype=torch.long, device=device),
                 torch.tensor([kl_w], dtype=torch.float32, device=device),
@@ -730,32 +862,88 @@ class MultiSourceLongDataStreamer:
         use_jsonl = has_jsonl and ((not has_arrow) or (self.rng.random() < agentic_ratio))
 
         if use_jsonl:
+            ids0, raw_w0 = self._read_jsonl_record()
+            if single_turn_long_agt and self.seq_len >= 65536:
+                min_long = min(self.seq_len // 2, 49152)
+                if len(ids0) < min_long:
+                    best_ids, best_w = ids0, raw_w0
+                    for _ in range(32):
+                        cand_ids, cand_w = self._read_jsonl_record()
+                        if len(cand_ids) > len(best_ids):
+                            best_ids, best_w = cand_ids, cand_w
+                        if len(best_ids) >= min_long:
+                            break
+                    ids0, raw_w0 = best_ids, best_w
             seq: List[int] = []
             ce_mask: List[float] = []
-            while len(seq) < self.seq_len:
-                ids, raw_w = self._read_jsonl_record()
-                if not ids:
-                    break
-                if raw_w is None:
-                    raw_w = [1.0 if x > 0.5 else 0.0 for x in self._assistant_token_weights(ids, ctx_weight=0.0)]
-                if len(ids) > self.seq_len:
-                    max_off = len(ids) - self.seq_len
-                    off = max_off if self.rng.random() < 0.45 else self.rng.randint(0, max_off)
-                    ids = ids[off : off + self.seq_len]
-                    raw_w = raw_w[off : off + self.seq_len - 1]
-                seq.extend(ids)
-                ce_mask.extend(raw_w)
-                seq.append(self.eos_id)
-                ce_mask.extend([0.0, 0.0])
-            if len(seq) < self.seq_len:
-                pad_n = self.seq_len - len(seq)
-                seq.extend(self._fill_general_ids(pad_n))
-                ce_mask.extend([0.0] * pad_n)
+            if ids0 and len(ids0) >= self.seq_len:
+                # Preserve sink header [0..1024) + end of context + full assistant <think>...</think>answer tail!
+                seq = self._slice_preserve_head_and_asst_tail(ids0, self.seq_len)
+                ce_mask = [0.0] * (self.seq_len - 1)
+            elif ids0 and (single_turn_long_agt or len(ids0) >= max(self.seq_len // 3, 8192)):
+                # Single coherent trajectory: prepend contiguous Arrow prefix (no multi-conversation EOS soup)
+                pad_n = self.seq_len - len(ids0) - 1
+                if pad_n > 0:
+                    seq = self._fill_general_ids(pad_n) + [self.eos_id] + ids0
+                else:
+                    seq = ids0[: self.seq_len]
+                ce_mask = [0.0] * (self.seq_len - 1)
+            else:
+                # Pack complete shorter trajectories; prepend Arrow prefix if short so final assistant turn lands deep.
+                packed_recs: List[Tuple[List[int], Optional[List[float]]]] = []
+                tot_len = 0
+                if ids0:
+                    packed_recs.append((ids0, raw_w0))
+                    tot_len += len(ids0) + 1
+                while tot_len < self.seq_len:
+                    ids_n, raw_wn = self._read_jsonl_record()
+                    if not ids_n:
+                        break
+                    if tot_len + len(ids_n) + 1 > self.seq_len and packed_recs:
+                        # Stop before overflowing unless we need to fill space; prepend Arrow prefix to land deep!
+                        break
+                    if len(ids_n) > self.seq_len:
+                        ids_n = self._slice_preserve_head_and_asst_tail(ids_n, self.seq_len)
+                        raw_wn = None
+                    packed_recs.append((ids_n, raw_wn))
+                    tot_len += len(ids_n) + 1
+                if tot_len < self.seq_len and packed_recs:
+                    pad_n = self.seq_len - tot_len
+                    seq.extend(self._fill_general_ids(pad_n))
+                    ce_mask.extend([0.0] * pad_n)
+                for ids_r, raw_wr in packed_recs:
+                    if raw_wr is None:
+                        raw_wr = [1.0 if x > 0.5 else 0.0 for x in self._assistant_token_weights(ids_r, ctx_weight=0.0)]
+                    seq.extend(ids_r)
+                    ce_mask.extend(raw_wr)
+                    seq.append(self.eos_id)
+                    ce_mask.extend([0.0, 0.0])
+                if len(seq) < self.seq_len:
+                    pad_n = self.seq_len - len(seq)
+                    seq.extend(self._fill_general_ids(pad_n))
+                    ce_mask.extend([0.0] * pad_n)
             seq = seq[: self.seq_len]
             ce_mask = (ce_mask + [0.0] * (self.seq_len - 1))[: self.seq_len - 1]
-            kl_w = [1.0 if cm > 0.0 else float(ctx_weight) for cm in ce_mask]
-            if sum(1 for cm in ce_mask if cm > 0.0) < 32:
-                kl_w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
+            if onpolicy_answer_ce or answer_boost_weight > 1.0 or think_boost_tokens > 0:
+                kl_w, ans_ce_mask = self._assistant_token_weights_and_ce(
+                    seq,
+                    ctx_weight=ctx_weight,
+                    asst_weight=float(asst_think_weight) if onpolicy_answer_ce else 2.0,
+                    think_boost_tokens=think_boost_tokens,
+                    think_boost_weight=think_boost_weight,
+                    answer_boost_weight=answer_boost_weight,
+                    onpolicy_answer_ce=onpolicy_answer_ce,
+                )
+                if rcl_only_ce:
+                    ce_mask = [0.0] * (self.seq_len - 1)
+                elif onpolicy_answer_ce:
+                    ce_mask = ans_ce_mask
+            else:
+                kl_w = [1.0 if cm > 0.0 else float(ctx_weight) for cm in ce_mask]
+                if sum(1 for cm in ce_mask if cm > 0.0) < 32:
+                    kl_w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
+                if rcl_only_ce:
+                    ce_mask = [0.0] * (self.seq_len - 1)
             return (
                 torch.tensor([seq], dtype=torch.long, device=device),
                 torch.tensor([kl_w], dtype=torch.float32, device=device),
@@ -785,6 +973,9 @@ def _run_ols_init(
     if not consumers or not student.adapters:
         return
     need_layers = set(consumers) | set(student.donor_layers)
+    use_xh = bool(student.retrofit_config.use_cross_head)
+    eff_n_seqs = 6 if use_xh else int(n_seqs)
+    eff_ridge = 1.0 if use_xh else float(ridge)
 
     if rank == 0:
         cap_k_chunks: Dict[int, List[torch.Tensor]] = {li: [] for li in need_layers}
@@ -809,7 +1000,7 @@ def _run_ols_init(
             hooks.append(a_mod.v_proj.register_forward_hook(_mk_vhk(li)))
 
         teacher.eval()
-        for _ in range(n_seqs):
+        for _ in range(eff_n_seqs):
             ids = streamer._fill_general_ids(ols_seq_len)
             x = torch.tensor([ids], dtype=torch.long, device=device)
             teacher.forward_hidden(x, force_full_kv=True)
@@ -825,12 +1016,77 @@ def _run_ols_init(
         n_h = student.num_kv_heads
         head_d = student.head_dim
 
-        print(f"[LastKV-OLS] Solved on N={next(iter(cap_k.values())).shape[0]} tokens (ridge={ridge})", flush=True)
+        print(
+            f"[LastKV-OLS] Solved on N={next(iter(cap_k.values())).shape[0]} tokens "
+            f"(cross_head={use_xh}, ridge={eff_ridge})",
+            flush=True,
+        )
         for c in consumers:
             d = student.consumer_to_donor[c]
             ad = student.adapters[str(c)]
             kc, kd = cap_k[c].float(), cap_k[d].float()
             vc, vd = cap_v[c].float(), cap_v[d].float()
+
+            if use_xh:
+                # 1) Cross-Head Complex 4x4 Ridge-OLS per frequency f on RoPE slice [0:rot_d]
+                r2_rope = 0.0
+                g_rope_mean = 1.0
+                if half_r > 0 and ad.xh_rope_a is not None and ad.xh_rope_b is not None:
+                    zc = torch.complex(kc[:, :, :half_r], kc[:, :, half_r:rot_d])  # [N, H_kv, half_r]
+                    zd = torch.complex(kd[:, :, :half_r], kd[:, :, half_r:rot_d])
+                    eye_h = torch.eye(n_h, device=device, dtype=torch.complex64)
+                    w_list = []
+                    for fi in range(half_r):
+                        xf = zd[:, :, fi]  # [N, H_don]
+                        yf = zc[:, :, fi]  # [N, H_cons]
+                        wf = torch.linalg.solve(xf.mH @ xf + eff_ridge * eye_h, xf.mH @ yf)  # [H_don, H_cons]
+                        w_list.append(wf)
+                    w_all = torch.stack(w_list, dim=0)  # [half_r, H_don, H_cons]
+                    zhat = torch.einsum("ndf,fdc->ncf", zd, w_all)
+                    r2_rope = 1.0 - (zc - zhat).abs().pow(2).sum().item() / (zc.abs().pow(2).sum().item() + 1e-8)
+                    rms_c = zc.abs().pow(2).mean(dim=(0, 2)).sqrt()
+                    rms_p = zhat.abs().pow(2).mean(dim=(0, 2)).sqrt()
+                    g_r = (rms_c / rms_p.clamp_min(1e-6)).clamp(1.0, 1.6)
+                    w_scaled = w_all * g_r.view(1, 1, n_h)
+                    ad.xh_rope_a.copy_(w_scaled.real.to(ad.xh_rope_a.dtype))
+                    ad.xh_rope_b.copy_(w_scaled.imag.to(ad.xh_rope_b.dtype))
+                    g_rope_mean = float(g_r.mean().item())
+
+                # 2) Cross-Head Real (H_kv * nope_dim) x (H_kv * nope_dim) Ridge-OLS on NoPE slice
+                r2_nope = 0.0
+                g_nope_mean = 1.0
+                if nope_d > 0 and ad.xh_nope is not None:
+                    nd_tot = n_h * nope_d
+                    X = kd[:, :, rot_d:].reshape(-1, nd_tot)
+                    Y = kc[:, :, rot_d:].reshape(-1, nd_tot)
+                    eye_n = torch.eye(nd_tot, device=device, dtype=torch.float32)
+                    W = torch.linalg.solve(X.T @ X + eff_ridge * eye_n, X.T @ Y)
+                    P = X @ W
+                    r2_nope = 1.0 - (Y - P).pow(2).sum().item() / ((Y - Y.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
+                    Y4 = Y.view(-1, n_h, nope_d)
+                    P4 = P.view(-1, n_h, nope_d)
+                    g_n = (
+                        Y4.pow(2).mean(dim=(0, 2)).sqrt() / P4.pow(2).mean(dim=(0, 2)).sqrt().clamp_min(1e-6)
+                    ).clamp(1.0, 1.6)
+                    W_scaled = (W.view(nd_tot, n_h, nope_d) * g_n.view(1, n_h, 1)).reshape(nd_tot, nd_tot)
+                    ad.xh_nope.copy_(W_scaled.to(ad.xh_nope.dtype))
+                    g_nope_mean = float(g_n.mean().item())
+
+                # 3) Cross-Head Real (H_kv * head_dim) x (H_kv * head_dim) Ridge-OLS on V
+                vd_tot = n_h * head_d
+                Xv = vd.reshape(-1, vd_tot)
+                Yv = vc.reshape(-1, vd_tot)
+                eye_v = torch.eye(vd_tot, device=device, dtype=torch.float32)
+                Wv = torch.linalg.solve(Xv.T @ Xv + eff_ridge * eye_v, Xv.T @ Yv)
+                Pv = Xv @ Wv
+                r2_v = 1.0 - (Yv - Pv).pow(2).sum().item() / ((Yv - Yv.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
+                ad.xh_mv.copy_(Wv.to(ad.xh_mv.dtype))
+                print(
+                    f"[LastKV-XH-OLS] L{c:2d} <- L{d:2d}: RoPE_R2={r2_rope:.3f}(g={g_rope_mean:.2f}x) "
+                    f"NoPE_R2={r2_nope:.3f}(g={g_nope_mean:.2f}x) V_R2={r2_v:.3f}",
+                    flush=True,
+                )
+                continue
 
             # 1) Complex Ridge-OLS on RoPE slice [0:rot_d] shrinking toward 1+0i
             # project_query uses z_r = conj(w) * z_q => Re(z_r * conj(z_d)) = Re(z_q * conj(w * z_d))
@@ -841,7 +1097,7 @@ def _run_ols_init(
                 zc = torch.complex(kc[:, :, :half_r], kc[:, :, half_r:rot_d])  # [N, H_kv, half_r]
                 zd = torch.complex(kd[:, :, :half_r], kd[:, :, half_r:rot_d])
                 num = (zd.conj() * zc).sum(dim=0)
-                den = (zd.abs().pow(2)).sum(dim=0) + ridge
+                den = (zd.abs().pow(2)).sum(dim=0) + eff_ridge
                 w_c = num / den  # [H_kv, half_r]
                 zhat = zd * w_c.unsqueeze(0)
                 r2_rope = 1.0 - (zc - zhat).abs().pow(2).sum().item() / (zc.abs().pow(2).sum().item() + 1e-8)
@@ -863,7 +1119,7 @@ def _run_ols_init(
                 for h_i in range(n_h):
                     X = kd[:, h_i, rot_d:]  # [N, nope_d]
                     Y = kc[:, h_i, rot_d:]
-                    W = torch.linalg.solve(X.T @ X + ridge * eye_n, X.T @ Y)
+                    W = torch.linalg.solve(X.T @ X + eff_ridge * eye_n, X.T @ Y)
                     P = X @ W
                     r2 = 1.0 - (Y - P).pow(2).sum().item() / ((Y - Y.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
                     g = float((Y.pow(2).mean().sqrt() / P.pow(2).mean().sqrt().clamp_min(1e-6)).clamp(1.0, 1.8).item())
@@ -880,7 +1136,7 @@ def _run_ols_init(
             for h_i in range(n_h):
                 X = vd[:, h_i, :]
                 Y = vc[:, h_i, :]
-                W = torch.linalg.solve(X.T @ X + ridge * eye_v, X.T @ Y)
+                W = torch.linalg.solve(X.T @ X + eff_ridge * eye_v, X.T @ Y)
                 P = X @ W
                 r2 = 1.0 - (Y - P).pow(2).sum().item() / ((Y - Y.mean(0, keepdim=True)).pow(2).sum().item() + 1e-8)
                 ad.mv[h_i].copy_(W.to(ad.mv.dtype))
@@ -911,11 +1167,23 @@ def _run_heldout_eval(
     """Compute deep-zone (pos >= 4096) Teacher-Student KL, dCE, and top-1 agreement %."""
     kl = dce = top1 = -1.0
     if rank == 0:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         student.eval()
         teacher.eval()
         t_h = teacher.forward_hidden(eval_ids, force_full_kv=True)
         s_h = student.forward_hidden(eval_ids, force_full_kv=False)
         lm_w = teacher.lm_head.weight
+        short_end = min(2048, eval_ids.size(1) - 1)
+        skl_s = st1_s = 0.0
+        tl_sh = F.linear(t_h[0, :short_end], lm_w).float()
+        sl_sh = F.linear(s_h[0, :short_end], lm_w).float()
+        t_lp_sh = F.log_softmax(tl_sh, dim=-1)
+        s_lp_sh = F.log_softmax(sl_sh, dim=-1)
+        skl_s = float((t_lp_sh.exp() * (t_lp_sh - s_lp_sh)).sum(dim=-1).mean().item())
+        st1_s = float((tl_sh.argmax(-1) == sl_sh.argmax(-1)).float().mean().item()) * 100.0
+        del tl_sh, sl_sh, t_lp_sh, s_lp_sh
+
         start = min(4096, eval_ids.size(1) // 2)
         L = eval_ids.size(1) - 1 - start
         kl_s = dce_s = t1_s = 0.0
@@ -934,8 +1202,8 @@ def _run_heldout_eval(
         top1 = t1_s / max(L, 1) * 100.0
         peak = torch.cuda.max_memory_allocated(eval_ids.device) / 1e9 if torch.cuda.is_available() else 0.0
         print(
-            f"\n=== [EVAL step {step:4d}] heldout[{start}..{eval_ids.size(1)}]: "
-            f"KL={kl:.4f} dCE={dce:+.4f} top1={top1:.2f}% peak={peak:.1f}GB ===\n",
+            f"\n=== [EVAL step {step:4d}] short[0..{short_end}]: KL={skl_s:.4f} top1={st1_s:.2f}% | "
+            f"deep[{start}..{eval_ids.size(1)}]: KL={kl:.4f} dCE={dce:+.4f} top1={top1:.2f}% peak={peak:.1f}GB ===\n",
             flush=True,
         )
         del t_h, s_h
@@ -958,7 +1226,9 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=40)
     ap.add_argument("--save-dir", type=str, required=True, help="Output checkpoint directory")
     ap.add_argument("--save-every", type=int, default=0)
-    ap.add_argument("--stage", type=str, default="joint", choices=("adapters", "joint", "longcal"))
+    ap.add_argument("--stage", type=str, default="joint", choices=("adapters", "bus_only", "attn_bus", "joint", "longcal"))
+    ap.add_argument("--cross-head-adapter", action="store_true", help="Enable CrossHeadPartialRoPEAdapter (1024-dim cross-head donor bus)")
+    ap.add_argument("--detach-donor-kv", action="store_true", help="Detach donor KV at consumer reads (skips bwd_dv/bwd_dk when L23 is frozen)")
     ap.add_argument("--unfreeze-mlp", action="store_true")
     ap.add_argument("--donor-layer", type=int, default=23)
     ap.add_argument("--chunk-size", type=int, default=2048)
@@ -989,6 +1259,13 @@ def main() -> None:
     ap.add_argument("--recall-weight", type=float, default=6.0)
     ap.add_argument("--agentic-ratio", type=float, default=0.40)
     ap.add_argument("--ctx-weight", type=float, default=0.15)
+    ap.add_argument("--asst-think-weight", type=float, default=3.0, help="KL weight multiplier across the assistant <think> body")
+    ap.add_argument("--single-turn-long-agt", action="store_true", help="Prefer long trajectories and avoid packing multiple EOS-separated conversations at >=64K")
+    ap.add_argument("--think-boost-tokens", type=int, default=0, help="Boost KL weight on first N tokens after <|im_start|>assistant and disable empty <think> in RCL")
+    ap.add_argument("--think-boost-weight", type=float, default=8.0, help="KL weight multiplier on <think> initiation tokens")
+    ap.add_argument("--answer-boost-weight", type=float, default=1.0, help="KL weight multiplier on </think> and post-</think> answer/tool tokens")
+    ap.add_argument("--rcl-only-ce", action="store_true", help="Restrict agentic_ce_weight strictly to RCL post-</think> answer payloads (0 CE on AGT/GEN)")
+    ap.add_argument("--onpolicy-answer-ce", action="store_true", help="Restrict AGT agentic_ce_weight strictly to [</think> .. <|im_end|>] of on-policy <think> trajectories")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=5)
     args = ap.parse_args()
@@ -1032,15 +1309,18 @@ def main() -> None:
     if args.resume_lastkv:
         model = load_lastkv_qwen3_5(args.model_path, device=device, dtype=torch.bfloat16)
         model.retrofit_config.gradient_checkpointing = True
+        model.retrofit_config.detach_donor_kv = bool(args.detach_donor_kv)
     else:
         s_base = Qwen3_5ForConditionalGeneration.from_pretrained(args.model_path, dtype=torch.bfloat16).to(device)
         s_rcfg = LastKVQwen3_5Config(
             donor_layers=(args.donor_layer,),
             chunk_size=args.chunk_size,
             sink_tokens=args.sink_tokens,
+            use_cross_head=args.cross_head_adapter,
             dyn_rank=args.dyn_rank,
             gated_dyn=True,
             gradient_checkpointing=True,
+            detach_donor_kv=bool(args.detach_donor_kv),
         )
         model = retrofit_qwen3_5(s_base, s_rcfg)
 
@@ -1167,6 +1447,13 @@ def main() -> None:
                 recall_weight=args.recall_weight,
                 agentic_ratio=args.agentic_ratio,
                 ctx_weight=args.ctx_weight,
+                asst_think_weight=args.asst_think_weight,
+                think_boost_tokens=args.think_boost_tokens,
+                think_boost_weight=args.think_boost_weight,
+                answer_boost_weight=args.answer_boost_weight,
+                rcl_only_ce=args.rcl_only_ce,
+                onpolicy_answer_ce=args.onpolicy_answer_ce,
+                single_turn_long_agt=args.single_turn_long_agt,
             )
             last_tag = mod_tag
             targets = x[:, 1:].contiguous()

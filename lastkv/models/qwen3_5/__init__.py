@@ -6,6 +6,7 @@ as well as any other ``Qwen3_5ForCausalLM`` / ``Qwen3_5ForConditionalGeneration`
 """
 
 from lastkv.models.qwen3_5.retrofit_qwen3_5 import (
+    CrossHeadPartialRoPEAdapter,
     LastKVQwen3_5Config,
     LastKVQwen3_5Model,
     PartialRoPEDualSubspaceAdapter,
@@ -16,6 +17,7 @@ from lastkv.models.qwen3_5.retrofit_qwen3_5 import (
 __all__ = [
     "LastKVQwen3_5Config",
     "PartialRoPEDualSubspaceAdapter",
+    "CrossHeadPartialRoPEAdapter",
     "LastKVQwen3_5Model",
     "retrofit_qwen3_5",
     "load_lastkv_qwen3_5",

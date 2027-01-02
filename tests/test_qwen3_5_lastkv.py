@@ -14,11 +14,13 @@ from lastkv.models.hf_retrofit.pinned_spans import (
     pinned_block_ids_for_spans,
 )
 from lastkv.models.qwen3_5 import (
+    CrossHeadPartialRoPEAdapter,
     LastKVQwen3_5Config,
     PartialRoPEDualSubspaceAdapter,
     load_lastkv_qwen3_5,
     retrofit_qwen3_5,
 )
+from lastkv.ops.xh_flash_attn import xh4_causal_attn_with_lse, xh4_causal_attn_with_lse_ref
 
 
 def _tiny_qwen3_5_model(device: torch.device):
@@ -241,10 +243,11 @@ def test_qwen3_5_long_tiled_split_dag_parity_and_grad() -> None:
         ),
     )
     m_tiled.adapters.load_state_dict(m_ref.adapters.state_dict())
-    # Force all sub-tile checkpoint paths at small S=64
+    # Force all sub-tile checkpoint paths (incl. segmented trailing GDN) at small S=64
     m_tiled._proj_tile = 16
     m_tiled._finish_tile = 16
     m_tiled._attn_query_tile = 16
+    m_tiled._gdn_split_dag_tile = 16
     m_tiled._split_dag_subckpt_min_s = 32
 
     x = torch.randint(0, 256, (1, 64), device=device)
@@ -259,8 +262,159 @@ def test_qwen3_5_long_tiled_split_dag_parity_and_grad() -> None:
     assert torch.allclose(m_ref.adapters["7"].mv.grad, m_tiled.adapters["7"].mv.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(m_ref.adapters["7"].dyno_w2.grad, m_tiled.adapters["7"].dyno_w2.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(
+        m_ref.text_model.layers[3].self_attn.k_proj.weight.grad,
+        m_tiled.text_model.layers[3].self_attn.k_proj.weight.grad,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    assert torch.allclose(
+        m_ref.text_model.layers[4].linear_attn.out_proj.weight.grad,
+        m_tiled.text_model.layers[4].linear_attn.out_proj.weight.grad,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    assert torch.allclose(
         m_ref.text_model.layers[7].mlp.down_proj.weight.grad,
         m_tiled.text_model.layers[7].mlp.down_proj.weight.grad,
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+def test_cross_head_adapter_identity_bus_only_and_roundtrip() -> None:
+    from lastkv.models.qwen3_5.train_qwen3_5_lastkv import _configure_param_groups
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(31)
+
+    # 1. Exact identity init on real Qwen3.5-4B head geometry
+    ad = CrossHeadPartialRoPEAdapter(
+        num_kv_heads=4, num_q_heads=16, head_dim=256, rotary_dim=64, dyn_rank=32
+    ).to(device)
+    q = torch.randn(2, 16, 8, 256, device=device)
+    q_xh = ad.project_query_xh(q)
+    assert q_xh.shape == (2, 16, 8, 4, 256)
+    for o in range(4):
+        for h in range(4):
+            sl = q_xh[:, o * 4 : (o + 1) * 4, :, h, :]
+            if h == o:
+                assert torch.allclose(sl, q[:, o * 4 : (o + 1) * 4], atol=1e-5)
+            else:
+                assert torch.allclose(sl, torch.zeros_like(sl), atol=1e-6)
+    o_xh = torch.randn(2, 16, 8, 4, 256, device=device)
+    o_out = ad.project_donor_output_xh(o_xh, q_raw_bhsd=q)
+    for o in range(4):
+        assert torch.allclose(o_out[:, o * 4 : (o + 1) * 4], o_xh[:, o * 4 : (o + 1) * 4, :, o, :], atol=1e-5)
+
+    # 2. Tiny model forward, bus_only param freeze, backward, prefill_and_generate, and export/reload
+    base = _tiny_qwen3_5_model(device)
+    wrapped = retrofit_qwen3_5(
+        base,
+        LastKVQwen3_5Config(
+            donor_layers=(3,),
+            chunk_size=16,
+            sink_tokens=4,
+            use_cross_head=True,
+            dyn_rank=8,
+            gated_dyn=True,
+            use_fla_gdn=False,
+        ),
+    )
+    groups, counts, _, _ = _configure_param_groups(
+        wrapped, stage="bus_only", mkmv_lr=4e-4, dyn_lr=2.5e-4, donor_write_lr=1.5e-5, unfreeze_mlp=True
+    )
+    assert set(counts.keys()) == {"mkmv", "dyn_adapter", "donor_write_bus"}
+    for g in groups:
+        if g["name"] == "dyn_adapter":
+            assert g["weight_decay"] == pytest.approx(0.01)
+        else:
+            assert g["weight_decay"] == pytest.approx(0.0)
+    # MLP, GDN, and consumer self_attn must be 100% frozen!
+    for l_idx, layer in enumerate(wrapped.text_model.layers):
+        assert not any(p.requires_grad for p in layer.mlp.parameters())
+        if wrapped.layer_types[l_idx] == "linear_attention":
+            assert not any(p.requires_grad for p in layer.linear_attn.parameters())
+        elif l_idx not in wrapped.donor_set:
+            assert not any(p.requires_grad for p in layer.self_attn.parameters())
+
+    x_long = torch.randint(0, 256, (1, 44), device=device)
+    wrapped.train()
+    out = wrapped(x_long, labels=x_long)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    assert wrapped.adapters["7"].xh_mv.grad is not None and wrapped.adapters["7"].xh_mv.grad.abs().sum() > 0
+    assert wrapped.adapters["7"].xh_rope_a.grad is not None and wrapped.adapters["7"].xh_rope_a.grad.abs().sum() > 0
+    assert wrapped.text_model.layers[3].self_attn.k_proj.weight.grad is not None
+
+    wrapped.eval()
+    with torch.no_grad():
+        logits_fwd = wrapped(x_long[:, :36], return_logits=True)["logits"][:, -1, :]
+        seq, _ = wrapped.prefill_and_generate(x_long[:, :36], max_new_tokens=4)
+    assert int(seq[0, 36].item()) == int(logits_fwd.argmax(dim=-1).item())
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        wrapped.export_lastkv_checkpoint(tmpdir)
+        reloaded = load_lastkv_qwen3_5(tmpdir, device=device, dtype=torch.float32)
+        assert reloaded.retrofit_config.use_cross_head is True
+        reloaded.retrofit_config.use_fla_gdn = False
+        reloaded.eval()
+        with torch.no_grad():
+            assert torch.allclose(wrapped.forward_hidden(x_long), reloaded.forward_hidden(x_long), atol=1e-4, rtol=1e-4)
+
+
+def test_xh4_causal_attn_triton_fwd_and_bwd_parity() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Triton xh4 kernel test")
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    B, H_q, H_kv, D = 1, 16, 4, 256
+    C, sink = 64, 32
+
+    for c_start, Q, S_don in [(64, 80, 144), (160, 96, 200)]:
+        q0 = (torch.randn(B, H_q, Q, H_kv, D, device=device, dtype=torch.bfloat16) * 0.25).detach()
+        k0 = (torch.randn(B, H_kv, S_don, D, device=device, dtype=torch.bfloat16) * 0.25).detach()
+        v0 = (torch.randn(B, H_kv, S_don, D, device=device, dtype=torch.bfloat16) * 0.25).detach()
+
+        q_tri = q0.clone().requires_grad_(True)
+        k_tri = k0.clone().requires_grad_(True)
+        v_tri = v0.clone().requires_grad_(True)
+        o_tri, lse_tri = xh4_causal_attn_with_lse(
+            q_tri, k_tri, v_tri, c_start=c_start, chunk_size=C, sink_tokens=sink, softmax_scale=D**-0.5
+        )
+
+        q_ref = q0.clone().requires_grad_(True)
+        k_ref = k0.clone().requires_grad_(True)
+        v_ref = v0.clone().requires_grad_(True)
+        o_ref, lse_ref = xh4_causal_attn_with_lse_ref(
+            q_ref, k_ref, v_ref, c_start=c_start, chunk_size=C, sink_tokens=sink, softmax_scale=D**-0.5
+        )
+
+        o_err = (o_tri.float() - o_ref.float()).abs().max().item()
+        fin = torch.isfinite(lse_ref)
+        assert torch.equal(torch.isfinite(lse_tri), fin)
+        lse_err = (lse_tri[fin] - lse_ref[fin]).abs().max().item() if fin.any() else 0.0
+        assert o_err < 1.5e-2, f"o_err={o_err} (c_start={c_start})"
+        assert lse_err < 2.5e-2, f"lse_err={lse_err} (c_start={c_start})"
+
+        # Test backward through BOTH o_xh AND lse (matching 2-way LSE merge!)
+        go = torch.randn_like(o_tri) * 0.25
+        gl = torch.randn_like(lse_tri) * 0.1
+        loss_tri = (o_tri.float() * go.float()).sum() + (torch.where(fin, lse_tri, 0.0) * gl).sum()
+        loss_ref = (o_ref.float() * go.float()).sum() + (torch.where(fin, lse_ref, 0.0) * gl).sum()
+        loss_tri.backward()
+        loss_ref.backward()
+
+        dq_err = (q_tri.grad.float() - q_ref.grad.float()).abs().max().item()
+        dk_err = (k_tri.grad.float() - k_ref.grad.float()).abs().max().item()
+        dv_err = (v_tri.grad.float() - v_ref.grad.float()).abs().max().item()
+        dv_rel = dv_err / max(v_ref.grad.float().abs().max().item(), 1e-6)
+        dk_rel = dk_err / max(k_ref.grad.float().abs().max().item(), 1e-6)
+        dq_rel = dq_err / max(q_ref.grad.float().abs().max().item(), 1e-6)
+        print(
+            f"[XH4-GRAD c_start={c_start}] o={o_err:.5f} lse={lse_err:.5f} "
+            f"dq={dq_err:.5f}(rel={dq_rel:.4f}) dk={dk_err:.5f}(rel={dk_rel:.4f}) dv={dv_err:.5f}(rel={dv_rel:.4f})",
+            flush=True,
+        )
+        assert dq_err < 2.5e-2 and dq_rel < 2e-2, f"dq_err={dq_err}, rel={dq_rel} (c_start={c_start})"
+        assert dk_err < 2.5e-2 and dk_rel < 2e-2, f"dk_err={dk_err}, rel={dk_rel} (c_start={c_start})"
+        assert dv_err < 2.5e-2 and dv_rel < 2e-2, f"dv_err={dv_err}, rel={dv_rel} (c_start={c_start})"

@@ -115,7 +115,7 @@ def compute_apc_safe_sliding_window(mode: str, chunk_size: int, block_size: int)
 # Safe fallback dequant / config helpers so kernels work both inside vLLM V1 and standalone!
 @triton.jit
 def _maybe_dequant_local(x):
-    return x.to(tl.bfloat16)
+    return x if x.dtype == tl.float16 else x.to(tl.bfloat16)
 
 
 def _get_vllm_qsa_helpers():
@@ -1379,6 +1379,7 @@ def _pack_xhdual_1kv_weights(
     dyno_w1: Optional[torch.Tensor],
     dyno_wq: Optional[torch.Tensor],
     dyno_w2: Optional[torch.Tensor],
+    dt: torch.dtype = torch.bfloat16,
 ) -> Tuple[Any, ...]:
     key = (
         mk_rope_a_hi.data_ptr(),
@@ -1387,11 +1388,11 @@ def _pack_xhdual_1kv_weights(
         dynq_w1.data_ptr() if dynq_w1 is not None else 0,
         dyno_w1.data_ptr() if dyno_w1 is not None else 0,
         mk_nope_hi.device,
+        dt,
     )
     cached = _QWEN4_VLLM_PACKED_W.get(key)
     if cached is not None:
         return cached
-    dt = torch.bfloat16
     half_r = mk_rope_a_hi.shape[-1]
     nope_d = mk_nope_hi.shape[0] // 2
     d_head = half_r * 2 + nope_d
@@ -2047,9 +2048,10 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
             next_max = tl.maximum(max_value, tl.max(scores, axis=1))
             alpha = tl.math.exp2(max_value - next_max)
             probabilities = tl.where(hi_valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
-            vh0 = tl.load(hi_v_cache_ptr + hv_base[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(tl.bfloat16)
-            vh1 = tl.load(hi_v_cache_ptr + (hv_base + stride_hv_head)[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(tl.bfloat16)
-            p_v = probabilities.to(tl.bfloat16)
+            V_DTYPE: tl.constexpr = tl.float16 if out_own_ptr.dtype.element_ty == tl.float16 else tl.bfloat16
+            vh0 = tl.load(hi_v_cache_ptr + hv_base[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(V_DTYPE)
+            vh1 = tl.load(hi_v_cache_ptr + (hv_base + stride_hv_head)[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(V_DTYPE)
+            p_v = probabilities.to(V_DTYPE)
             acc_own = acc_own * alpha[:, None]
             acc_h0 = tl.dot(p_v, vh0, acc=acc_h0 * alpha[:, None])
             acc_h1 = tl.dot(p_v, vh1, acc=acc_h1 * alpha[:, None])
@@ -2076,10 +2078,11 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
             next_max = tl.maximum(max_value, tl.max(scores, axis=1))
             alpha = tl.math.exp2(max_value - next_max)
             probabilities = tl.where(own_valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
-            ov0 = tl.load(own_v_cache_ptr + ov_base[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(tl.bfloat16)
-            ov1 = tl.load(own_v_cache_ptr + (ov_base + stride_ov_head)[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(tl.bfloat16)
-            p0 = tl.where(is_h0[:, None], probabilities, 0.0).to(tl.bfloat16)
-            p1 = tl.where(is_h0[:, None], 0.0, probabilities).to(tl.bfloat16)
+            V_DTYPE: tl.constexpr = tl.float16 if out_own_ptr.dtype.element_ty == tl.float16 else tl.bfloat16
+            ov0 = tl.load(own_v_cache_ptr + ov_base[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(V_DTYPE)
+            ov1 = tl.load(own_v_cache_ptr + (ov_base + stride_ov_head)[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(V_DTYPE)
+            p0 = tl.where(is_h0[:, None], probabilities, 0.0).to(V_DTYPE)
+            p1 = tl.where(is_h0[:, None], 0.0, probabilities).to(V_DTYPE)
             acc_own = tl.dot(p0, ov0, acc=acc_own * alpha[:, None])
             acc_own = tl.dot(p1, ov1, acc=acc_own)
             acc_h0 = acc_h0 * alpha[:, None]
@@ -2133,18 +2136,19 @@ def _qsa_xhdual_allheads_multimode_splitk_kernel(
             alpha = tl.math.exp2(max_value - next_max)
             probabilities = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
 
-            ov0 = tl.load(own_v_cache_ptr + ov_base[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(tl.bfloat16)
-            ov1 = tl.load(own_v_cache_ptr + (ov_base + stride_ov_head)[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(tl.bfloat16)
-            vh0 = tl.load(hi_v_cache_ptr + hv_base[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(tl.bfloat16)
-            vh1 = tl.load(hi_v_cache_ptr + (hv_base + stride_hv_head)[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(tl.bfloat16)
+            V_DTYPE: tl.constexpr = tl.float16 if out_own_ptr.dtype.element_ty == tl.float16 else tl.bfloat16
+            ov0 = tl.load(own_v_cache_ptr + ov_base[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(V_DTYPE)
+            ov1 = tl.load(own_v_cache_ptr + (ov_base + stride_ov_head)[:, None] + dim_offsets[None, :], mask=own_valid[:, None], other=0.0).to(V_DTYPE)
+            vh0 = tl.load(hi_v_cache_ptr + hv_base[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(V_DTYPE)
+            vh1 = tl.load(hi_v_cache_ptr + (hv_base + stride_hv_head)[:, None] + dim_offsets[None, :], mask=hi_valid[:, None], other=0.0).to(V_DTYPE)
             if PREV_CHUNK_MODE == 1:
                 p_own = tl.where(is_cur[None, :], probabilities, 0.0)
-                p_don = tl.where(is_cur[None, :], 0.0, probabilities).to(tl.bfloat16)
+                p_don = tl.where(is_cur[None, :], 0.0, probabilities).to(V_DTYPE)
             else:
                 p_own = tl.where(is_cur[None, :], probabilities, tl.where(is_prev[None, :], av_vec * probabilities, 0.0))
-                p_don = tl.where(is_cur[None, :], 0.0, tl.where(is_prev[None, :], om_av_vec * probabilities, probabilities)).to(tl.bfloat16)
-            p0 = tl.where(is_h0[:, None], p_own, 0.0).to(tl.bfloat16)
-            p1 = tl.where(is_h0[:, None], 0.0, p_own).to(tl.bfloat16)
+                p_don = tl.where(is_cur[None, :], 0.0, tl.where(is_prev[None, :], om_av_vec * probabilities, probabilities)).to(V_DTYPE)
+            p0 = tl.where(is_h0[:, None], p_own, 0.0).to(V_DTYPE)
+            p1 = tl.where(is_h0[:, None], 0.0, p_own).to(V_DTYPE)
             acc_own = tl.dot(p0, ov0, acc=acc_own * alpha[:, None])
             acc_own = tl.dot(p1, ov1, acc=acc_own)
             acc_h0 = tl.dot(p_don, vh0, acc=acc_h0 * alpha[:, None])
@@ -2218,7 +2222,7 @@ def qsa_lastkv_multimode_paged_attention(
     head_dim = q.shape[2]
     num_kv_heads = own_k_cache.shape[2]
     has_mkmv = (mk_rope_a is not None) and (mk_rope_b is not None) and (mk_nope is not None) and (mv is not None)
-    is_fp8 = own_k_cache.dtype != torch.bfloat16
+    is_fp8 = own_k_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
 
     q_past = _fast_qwen4_dual_q(q, mk_rope_a, mk_rope_b, mk_nope) if has_mkmv else q
 
@@ -2368,8 +2372,13 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
     mode_id = PREV_CHUNK_MODE_TO_ID[prev_chunk_mode]
     if not q.is_contiguous():
         q = q.contiguous()
+    work_dt = (
+        out.dtype
+        if out.dtype in (torch.float16, torch.bfloat16)
+        else (q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.bfloat16)
+    )
     if q_raw_for_dyn is None:
-        q_raw_for_dyn = q if q.dtype == torch.bfloat16 else q.to(torch.bfloat16)
+        q_raw_for_dyn = q if q.dtype == work_dt else q.to(work_dt)
     head_dim = q.shape[2]
     num_kv_heads = own_k_cache.shape[2]
     assert num_kv_heads == 2, f"QSA xhdual kernel requires H_kv=2 (TP=1), got {num_kv_heads}"
@@ -2382,20 +2391,20 @@ def qsa_lastkv_xhdual_multimode_paged_attention(
         and (mk_nope_lo is not None)
         and (mv_lo is not None)
     )
-    is_fp8 = own_k_cache.dtype != torch.bfloat16
+    is_fp8 = own_k_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
 
     # Fast Hopper 1-KV all-16-heads-in-1-CTA (`BLOCK_M=16`) + fused 1-row Triton pre/post path!
     if (not has_lo) and q.shape[1] == 16 and head_dim == 256:
         import os as _os
         n_tok = q.shape[0]
         dev = q.device
-        dt = torch.bfloat16
+        dt = work_dt
         half_r = mk_rope_a_hi.shape[-1]
         rope_d = half_r * 2
         nope_d = head_dim - rope_d
         block_n_nope = triton.next_power_of_2(nope_d)
         ra_o, rb_o, mkn_bmm, mv_bmm, dynq_w13, dynq_w2_c, dyno_w1_c, dyno_wq_c, dyno_w2_c, dynq_w13_wq = _pack_xhdual_1kv_weights(
-            mk_rope_a_hi, mk_rope_b_hi, mk_nope_hi, mv_hi, dynq_w1, dynq_w3, dynq_w2, dyno_w1, dyno_wq, dyno_w2
+            mk_rope_a_hi, mk_rope_b_hi, mk_nope_hi, mv_hi, dynq_w1, dynq_w3, dynq_w2, dyno_w1, dyno_wq, dyno_w2, dt=dt
         )
         if q_raw_for_dyn.dtype == dt and q_raw_for_dyn.is_contiguous():
             q_bf16 = q_raw_for_dyn

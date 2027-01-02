@@ -85,6 +85,14 @@ except Exception:
     _FLEX_AVAILABLE = False
 
 
+def _cuda_has_sm80(dev: torch.device) -> bool:
+    """Return True iff ``dev`` is an Ampere+ (sm_80+) CUDA GPU supporting FlashAttention / FlexAttention."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(dev)
+    return major >= 8
+
+
 def _ensure_last_dim_contiguous(t: torch.Tensor) -> torch.Tensor:
     return t if t.stride(-1) == 1 else t.contiguous()
 
@@ -642,6 +650,8 @@ def _flex_attn_with_lse_bshd(
     softmax_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable FlexAttention with analytical BlockMask returning (O [B, Q, H, D], LSE [B, H, Q])."""
+    if _compiled_flex_plain is None or not _cuda_has_sm80(q.device):
+        return _sdpa_single_with_lse_bshd(q, k, v, win, float(softmax_scale))
     q_len = q.size(1)
     kv_len = k.size(1)
     q_off = kv_len - q_len
@@ -749,7 +759,10 @@ def _aten_bottom_right_causal_with_lse_bshd(
 
     Decomposes `K [B, P+Q, H, D]` into unmasked prefix `[0:P]` (`is_causal=False`) + square causal
     diagonal `[P:P+Q]` (`is_causal=True`, `Sq == Sk == Q`), avoiding PyTorch's top-left causal bug!
+    On pre-Ampere GPUs (`sm < 80`, e.g. Turing `sm_75`), falls back cleanly to tiled SDPA with LSE.
     """
+    if not _cuda_has_sm80(q.device):
+        return _sdpa_single_with_lse_bshd(q, k, v, None, float(softmax_scale))
     B, Q, Hq, D = q.shape
     Sk = k.size(1)
     qh = q.transpose(1, 2).contiguous()
@@ -1027,7 +1040,7 @@ def dispatch_single_zone_causal_attn(
 ) -> torch.Tensor:
     """Fast 1-zone bottom-right causal attention on [B, S, H, D] across FA2/FA3/AtenFlash/Flex/SDPA."""
     scale = (q.size(-1) ** (-0.5)) if softmax_scale is None else float(softmax_scale)
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+    if q.is_cuda and _cuda_has_sm80(q.device) and q.dtype in (torch.bfloat16, torch.float16):
         if _FA_TRAIN_AVAILABLE:
             ws = (window_size - 1, 0) if window_size is not None else (-1, -1)
             return _fa_func(q, k, v, softmax_scale=scale, causal=True, window_size=ws)
@@ -1093,7 +1106,7 @@ def sliding_2zone_attn_v2(
     scale = (q.size(-1) ** (-0.5)) if softmax_scale is None else float(softmax_scale)
     win_left = window_size - 1
 
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+    if q.is_cuda and _cuda_has_sm80(q.device) and q.dtype in (torch.bfloat16, torch.float16):
         if _FA_TRAIN_AVAILABLE:
             return SlidingTwoZoneFlashAttnV2.apply(
                 q, k_curr_win, v_curr_win, k_far, v_far, win_left, scale, deterministic
@@ -1117,7 +1130,12 @@ def sliding_2zone_attn_v2(
             out, _ = merge_lse_2way_tiled_diff(o1, lse1, o2, lse2)
             return out
 
-    return _sdpa_2zone_reference(q, k_curr_win, v_curr_win, k_far, v_far, win_left, scale)
+    if q.size(1) * (k_curr_win.size(1) + k_far.size(1)) <= 4_194_304:
+        return _sdpa_2zone_reference(q, k_curr_win, v_curr_win, k_far, v_far, win_left, scale)
+    o1, lse1 = _sdpa_single_with_lse_bshd(q, k_curr_win, v_curr_win, window_size, scale)
+    o2, lse2 = _sdpa_single_with_lse_bshd(q, k_far, v_far, None, scale)
+    out, _ = merge_lse_2way_tiled_diff(o1, lse1, o2, lse2)
+    return out
 
 
 def sliding_1c_fullseq_attn(
@@ -1252,7 +1270,8 @@ def _varlen_attn_with_lse_thd(
     T, Hq, D = q.shape
     needs_grad = q.requires_grad or k.requires_grad or v.requires_grad
 
-    if (not needs_grad) and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and _VLLM_FA_AVAILABLE:
+    has_sm80 = _cuda_has_sm80(q.device)
+    if (not needs_grad) and has_sm80 and q.dtype in (torch.bfloat16, torch.float16) and _VLLM_FA_AVAILABLE:
         ws = [window_size - 1, 0] if window_size is not None else [-1, -1]
         out, lse = _vllm_fa_varlen_func(
             q.contiguous(),
@@ -1280,7 +1299,7 @@ def _varlen_attn_with_lse_thd(
         qi = q[s:e].unsqueeze(0)
         ki = k[s:e].unsqueeze(0)
         vi = v[s:e].unsqueeze(0)
-        if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+        if has_sm80 and q.dtype in (torch.bfloat16, torch.float16):
             if window_size is None:
                 oi, li = _aten_bottom_right_causal_with_lse_bshd(qi, ki, vi, softmax_scale)
             elif _FLEX_AVAILABLE:
@@ -1300,22 +1319,56 @@ def _sdpa_single_with_lse_bshd(
     v: torch.Tensor,
     window_size: Optional[int],
     softmax_scale: float,
+    q_tile: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, Q, Hq, D = q.shape
     Sk = k.size(1)
     qt = q.transpose(1, 2).float()
     kt, vt = _expand_kv_heads_bhsd(Hq, k.transpose(1, 2).float(), v.transpose(1, 2).float())
-    sc = torch.matmul(qt, kt.transpose(-2, -1)) * softmax_scale
     off = Sk - Q
-    qp = torch.arange(Q, device=q.device).view(Q, 1) + off
     kp = torch.arange(Sk, device=q.device).view(1, Sk)
-    m = kp <= qp
-    if window_size is not None:
-        m = m & (kp >= (qp - (window_size - 1)))
-    sc = sc.masked_fill(~m.unsqueeze(0).unsqueeze(0), float("-inf"))
-    lse = torch.logsumexp(sc, dim=-1)
-    probs = torch.exp(sc - lse.unsqueeze(-1))
-    out = torch.matmul(probs, vt).transpose(1, 2).to(q.dtype).contiguous()
+
+    if Q <= q_tile:
+        sc = torch.matmul(qt, kt.transpose(-2, -1)) * softmax_scale
+        qp = torch.arange(Q, device=q.device).view(Q, 1) + off
+        m = kp <= qp
+        if window_size is not None:
+            m = m & (kp >= (qp - (window_size - 1)))
+        sc = sc.masked_fill(~m.unsqueeze(0).unsqueeze(0), float("-inf"))
+        lse = torch.logsumexp(sc, dim=-1)
+        has_valid = torch.isfinite(lse)
+        safe_lse = torch.where(has_valid, lse, torch.zeros_like(lse))
+        probs = torch.where(has_valid.unsqueeze(-1), torch.exp(sc - safe_lse.unsqueeze(-1)), torch.zeros_like(sc))
+        out = torch.matmul(probs, vt).transpose(1, 2).to(q.dtype).contiguous()
+        return out, lse
+
+    out_chunks: list[torch.Tensor] = []
+    lse_chunks: list[torch.Tensor] = []
+    kt_t = kt.transpose(-2, -1)
+    for qs in range(0, Q, q_tile):
+        qe = min(qs + q_tile, Q)
+        q_sub = qt[:, :, qs:qe, :]
+        qp = torch.arange(qs, qe, device=q.device).view(qe - qs, 1) + off
+        k_hi = min(Sk, int(qe - 1 + off) + 1)
+        k_lo = max(0, int(qs + off) - (window_size - 1)) if window_size is not None else 0
+        if k_lo >= k_hi:
+            out_chunks.append(torch.zeros((B, Hq, qe - qs, D), dtype=q.dtype, device=q.device))
+            lse_chunks.append(torch.full((B, Hq, qe - qs), float("-inf"), dtype=torch.float32, device=q.device))
+            continue
+        kp_sub = kp[:, k_lo:k_hi]
+        sc = torch.matmul(q_sub, kt_t[:, :, :, k_lo:k_hi]) * softmax_scale
+        m = kp_sub <= qp
+        if window_size is not None:
+            m = m & (kp_sub >= (qp - (window_size - 1)))
+        sc = sc.masked_fill(~m.unsqueeze(0).unsqueeze(0), float("-inf"))
+        lse_c = torch.logsumexp(sc, dim=-1)
+        has_valid = torch.isfinite(lse_c)
+        safe_lse = torch.where(has_valid, lse_c, torch.zeros_like(lse_c))
+        probs = torch.where(has_valid.unsqueeze(-1), torch.exp(sc - safe_lse.unsqueeze(-1)), torch.zeros_like(sc))
+        out_chunks.append(torch.matmul(probs, vt[:, :, k_lo:k_hi, :]).to(q.dtype))
+        lse_chunks.append(lse_c)
+    out = torch.cat(out_chunks, dim=2).transpose(1, 2).contiguous()
+    lse = torch.cat(lse_chunks, dim=2).contiguous()
     return out, lse
 
 
@@ -1570,7 +1623,7 @@ def sliding_1c_varlen_attn(
     scale = (q.size(-1) ** (-0.5)) if softmax_scale is None else float(softmax_scale)
     win_left = meta.window_size - 1
 
-    if _FA_TRAIN_AVAILABLE and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+    if _FA_TRAIN_AVAILABLE and _cuda_has_sm80(q.device) and q.dtype in (torch.bfloat16, torch.float16):
         return _SlidingVarlenTwoZoneFAFunc.apply(
             q,
             k_own,
