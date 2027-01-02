@@ -252,6 +252,29 @@ All official and community engine integrations share the same deterministic nume
 
 ---
 
+## Full-Set Quality & Retention (`LastKV-Qwen4-Preview 1L` vs. Official `Qwen4 10L`)
+
+Symmetric full-set evaluations comparing [`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) (`10L → 1L [L27]`, `-90.0%` global KV) against Official `Qwen4-35B-A3B` (`10L` Full-KV), reporting both high-retention benchmarks and known weaker multi-hop/agentic tasks transparently (see [`docs/HF_MODEL_CARD_QWEN4_PREVIEW.md`](docs/HF_MODEL_CARD_QWEN4_PREVIEW.md) and [`docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md`](docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md)):
+
+| Benchmark | Context | Split | LastKV (1L) | Stock Qwen4 (10L) | Delta / Retention |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RULER 32K–128K (Core-5 / All-6)** | 32K–128K | Full-144 | **99.79% / 94.3%** | 100.00% / 95.1% | −0.21 / −0.8 pp (**99.8% / 99.2%**) |
+| **RULER 256K / 512K (Core-5)** | 256K / 512K | Full | **100.00% / 98.75%** | 100.00% / 100.00% | 0.00 / −1.25 pp (**100% / 98.8%**) |
+| **RULER 1M (All-6 / Core-5)** | ~956K | Full-48 | **94.79% / 98.75%** | 91.15% / 99.38% | **+3.65 pp** / −0.63 pp |
+| **StrongREJECT (Safety)** | Std | Full-313 | **99.44%** | 99.68% | −0.24 pp (**99.8%**) |
+| **MMMU-Pro (Vision VLM)** | Std | Full-1,730 | **76.40%** | 76.69% | −0.29 pp (**99.6%**) |
+| **Video-MME 64f / Long-256f** | 64f / 256f | Full-2,700 / 900 | **67.48% / 60.44%** | 68.63% / 61.11% | −1.15 / −0.67 pp (**98.3% / 98.9%**) |
+| **SWE-bench-Pro** | 1M | Full-51 | **62.75%** (32/51) | 64.71% (33/51) | −1.96 pp (**97.0%**) |
+| **ComplexConstraints** | Std | Full | **52.5%** | 55.3% | −2.8 pp (**95.0%**) |
+| **OfficeQA-Pro** *(weaker)* | 1M | Full-133 | **56.39%** (75/133) | 63.91% (85/133) | −7.52 pp (88.2%) |
+| **LongBench-v2** *(weaker)* | 1M | Full-503 | **38.77%** (195/503) | 46.72% | −7.95 pp (83.0%) |
+| **Terminal-Bench 2.1** *(weaker)* | 512K | Full-89 | **56.18%** (50/89) | 68.54% (61/89) | −12.36 pp (82.0%) |
+| **`perfbench kl` Teacher-Forcing** | Mixed VLM/Agent | `lite` (`6,429` tok) | **`Top-20 KL = 0.0055`** | Reference (`10L`) | **`Top-1 = 96.32%`** (`98.73%` reasoning, `97.84%` image chat) |
+
+> **Broad Hardware & Runtime Support (Not H100-Only):** Runs across **NVIDIA Turing (`sm_75`: T4 / RTX 2080 Ti)**, **Ampere (`sm_80/86`: A100 / RTX 3090)**, **Ada (`sm_89`: L4 / RTX 4090)**, **Hopper (`sm_90`: H100 / H200)**, **Blackwell (`sm_100/120`: B200 / RTX 5090)**, **AMD ROCm / HIP (`MI300X` / `RX 7900 XTX`, [`docs/ROCM.md`](docs/ROCM.md))**, **Apple Silicon MLX (`16GB–128GB` Macs)**, and **Ollama / `llama.cpp` GGUF v3** ([`docs/OLLAMA_AND_MLX_GUIDE.md`](docs/OLLAMA_AND_MLX_GUIDE.md)).
+
+---
+
 ## Verified H100 80GB Highlights (Symmetric Zero-Approximation Hopper Kernels)
 
 Both Standard Transformer (`Full-KV Turbo`) and `LastKV Turbo` use identical fused Triton kernels, packed projections, micro-batched zero-spike I/O, >1M-token tiled cuDNN FA, and multi-GPU CUDA Graphs. See **[`benchmarks/README.md`](benchmarks/README.md)** and [`benchmarks/results/`](benchmarks/results/) for complete per-topology throughput (`tok/s`, `RGB FPS`, `views/s`, `Mrays/s`), latency, memory, concurrency, and horizon tables + raw JSONs.
