@@ -49,6 +49,18 @@ _PRESETS: Dict[str, Dict[str, Any]] = {
         "head_dim": 256,
         "num_kv_heads": 4,
     },
+    "qwen3.5-9b": {
+        "hf_model_id": "Qwen/Qwen3.5-9B",
+        "arch": "qwen3_5",
+        "num_layers": 32,
+        "donor_layer": 23,
+        "consumer_layers": [3, 7, 11, 15, 19, 27, 31],
+        "chunk_size": 2048,
+        "sink_tokens": 256,
+        "rotary_dim": 64,
+        "head_dim": 256,
+        "num_kv_heads": 4,
+    },
     "dense-9b": {
         "hf_model_id": "Qwen/Qwen3-8B",
         "arch": "qwen3",

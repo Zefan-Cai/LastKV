@@ -20,6 +20,8 @@ python examples/mlx_lastkv/run_mlx_full_model.py --plan-mac
 |---|---|---|---:|---:|---:|---|---:|
 | 16GB MacBook Air | `qwen3.5-4b` (`8L -> 1L`) | `Q4` (2.1 GiB) / `FP8` | `9.54 GiB` | 610K | **1M (cap)** | `4,096 -> 575 MiB` | **`7.1x`** |
 | 16GB MacBook Air | `qwen3.5-4b` (`8L -> 1L`) | `Q4` (2.1 GiB) / `FP8K_INT4V` | `9.54 GiB` | 781K | **1M (cap)** | `3,200 -> 463 MiB` | **`6.9x`** |
+| 16GB MacBook Air | `qwen3.5-9b` (`8L -> 1L`) | `Q4` (4.7 GiB) / `BF16` | `6.90 GiB` | 220K | **1M (cap)** | `8,192 -> 1,087 MiB` | **`7.5x`** |
+| 16GB MacBook Air | `qwen3.5-9b` (`8L -> 1L`) | `Q4` (4.7 GiB) / `FP8` | `6.90 GiB` | 441K | **1M (cap)** | `4,096 -> 575 MiB` | **`7.1x`** |
 | 16GB MacBook Air | `dense-9b` (`36L -> 1L`) | `Q4` (4.7 GiB) / `BF16` | `6.75 GiB` | 47K | **1M (cap)** | `36,864 -> 1,339 MiB` | **`27.5x`** |
 | 16GB MacBook Air | `dense-9b` (`36L -> 1L`) | `Q4` (4.7 GiB) / `FP8` | `6.75 GiB` | 95K | **1M (cap)** | `18,432 -> 827 MiB` | **`22.3x`** |
 | 24GB MacBook Pro/Air | `dense-9b` (`36L -> 1L`) | `Q4` (4.7 GiB) / `BF16` | `13.75 GiB` | 97K | **1M (cap)** | `36,864 -> 1,339 MiB` | **`27.5x`** |

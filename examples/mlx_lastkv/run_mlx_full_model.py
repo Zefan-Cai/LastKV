@@ -86,6 +86,8 @@ def run_plan_mac() -> None:
     specs = [
         ("16GB MacBook Air", "qwen3.5-4b", "q4", "fp8"),
         ("16GB MacBook Air", "qwen3.5-4b", "q4", "fp8k_int4v"),
+        ("16GB MacBook Air", "qwen3.5-9b", "q4", "bf16"),
+        ("16GB MacBook Air", "qwen3.5-9b", "q4", "fp8"),
         ("16GB MacBook Air", "dense-9b", "q4", "bf16"),
         ("16GB MacBook Air", "dense-9b", "q4", "fp8"),
         ("24GB MacBook Pro/Air", "dense-9b", "q4", "bf16"),

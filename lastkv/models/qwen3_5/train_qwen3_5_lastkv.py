@@ -514,10 +514,12 @@ class MultiSourceLongDataStreamer:
         asst_weight: float = 1.0,
         think_boost_tokens: int = 0,
         think_boost_weight: float = 8.0,
+        think_close_tokens: int = 0,
+        think_close_weight: float = 12.0,
         answer_boost_weight: float = 1.0,
         onpolicy_answer_ce: bool = False,
     ) -> Tuple[List[float], List[float]]:
-        """Weight assistant tokens, opening ``<think>`` tokens, and ``</think>`` + final answer tokens.
+        """Weight assistant tokens, opening ``<think>`` tokens, closing ``</think>`` transition, and final answers.
 
         When ``onpolicy_answer_ce=True``, returns a CE mask that is ``1.0`` strictly on
         ``[</think> .. <|im_end|>]`` inside assistant turns that opened ``<think>``, and ``0.0``
@@ -528,6 +530,7 @@ class MultiSourceLongDataStreamer:
         ce = [0.0] * n
         in_asst = False
         asst_tok_pos = 0
+        turn_start_idx = 0
         seen_think_start = False
         after_think_end = False
         eff_ans_w = max(float(asst_weight), float(answer_boost_weight))
@@ -537,6 +540,7 @@ class MultiSourceLongDataStreamer:
             if tok_i == self._im_start_id:
                 in_asst = (i + 1 < n and ids[i + 1] == self._asst_id)
                 asst_tok_pos = 0
+                turn_start_idx = i
                 seen_think_start = False
                 after_think_end = False
             if in_asst:
@@ -544,16 +548,22 @@ class MultiSourceLongDataStreamer:
                     seen_think_start = True
                 if tok_i == self._think_end_id:
                     after_think_end = True
+                    if think_close_tokens > 0 and seen_think_start:
+                        lo_c = max(turn_start_idx + 2, i - int(think_close_tokens))
+                        cw = float(think_close_weight)
+                        for j in range(lo_c, i + 1):
+                            if cw > w[j]:
+                                w[j] = cw
                 if asst_tok_pos < 2:
                     w[i] = float(ctx_weight)
                 elif after_think_end:
-                    w[i] = eff_ans_w
+                    w[i] = max(w[i], eff_ans_w)
                     if onpolicy_answer_ce and seen_think_start:
                         ce[i] = 1.0
                 elif think_boost_tokens > 0 and 2 <= asst_tok_pos < 2 + think_boost_tokens:
-                    w[i] = float(think_boost_weight)
+                    w[i] = max(w[i], float(think_boost_weight))
                 else:
-                    w[i] = float(asst_weight)
+                    w[i] = max(w[i], float(asst_weight))
                 asst_tok_pos += 1
             if tok_i == self._im_end_id:
                 in_asst = False
@@ -837,10 +847,13 @@ class MultiSourceLongDataStreamer:
         asst_think_weight: float = 3.0,
         think_boost_tokens: int = 0,
         think_boost_weight: float = 8.0,
+        think_close_tokens: int = 0,
+        think_close_weight: float = 12.0,
         answer_boost_weight: float = 1.0,
         rcl_only_ce: bool = False,
         onpolicy_answer_ce: bool = False,
         single_turn_long_agt: bool = False,
+        align_agt_at_zero: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], str]:
         if recall_mix_ratio > 0.0 and self.rng.random() < recall_mix_ratio:
             seq, kl_w, ce_w, tag = self._sample_pure_donor_recall(
@@ -876,17 +889,27 @@ class MultiSourceLongDataStreamer:
                     ids0, raw_w0 = best_ids, best_w
             seq: List[int] = []
             ce_mask: List[float] = []
+            valid_prefix_len: Optional[int] = None
             if ids0 and len(ids0) >= self.seq_len:
                 # Preserve sink header [0..1024) + end of context + full assistant <think>...</think>answer tail!
                 seq = self._slice_preserve_head_and_asst_tail(ids0, self.seq_len)
                 ce_mask = [0.0] * (self.seq_len - 1)
-            elif ids0 and (single_turn_long_agt or len(ids0) >= max(self.seq_len // 3, 8192)):
-                # Single coherent trajectory: prepend contiguous Arrow prefix (no multi-conversation EOS soup)
+            elif ids0 and (align_agt_at_zero or single_turn_long_agt or len(ids0) >= max(self.seq_len // 3, 8192)):
                 pad_n = self.seq_len - len(ids0) - 1
-                if pad_n > 0:
-                    seq = self._fill_general_ids(pad_n) + [self.eos_id] + ids0
+                if align_agt_at_zero:
+                    # Place trajectory at position 0 (real prompt inside sink [0..1024), clean GDN_state == 0)
+                    # and zero-mask all trailing filler tokens so DDP seq_len stays uniform with zero gradient noise.
+                    valid_prefix_len = len(ids0)
+                    if pad_n > 0:
+                        seq = ids0 + [self.eos_id] + self._fill_general_ids(pad_n)
+                    else:
+                        seq = ids0[: self.seq_len]
                 else:
-                    seq = ids0[: self.seq_len]
+                    # Legacy behavior: prepend contiguous Arrow prefix
+                    if pad_n > 0:
+                        seq = self._fill_general_ids(pad_n) + [self.eos_id] + ids0
+                    else:
+                        seq = ids0[: self.seq_len]
                 ce_mask = [0.0] * (self.seq_len - 1)
             else:
                 # Pack complete shorter trajectories; prepend Arrow prefix if short so final assistant turn lands deep.
@@ -924,13 +947,15 @@ class MultiSourceLongDataStreamer:
                     ce_mask.extend([0.0] * pad_n)
             seq = seq[: self.seq_len]
             ce_mask = (ce_mask + [0.0] * (self.seq_len - 1))[: self.seq_len - 1]
-            if onpolicy_answer_ce or answer_boost_weight > 1.0 or think_boost_tokens > 0:
+            if onpolicy_answer_ce or answer_boost_weight > 1.0 or think_boost_tokens > 0 or think_close_tokens > 0:
                 kl_w, ans_ce_mask = self._assistant_token_weights_and_ce(
                     seq,
                     ctx_weight=ctx_weight,
                     asst_weight=float(asst_think_weight) if onpolicy_answer_ce else 2.0,
                     think_boost_tokens=think_boost_tokens,
                     think_boost_weight=think_boost_weight,
+                    think_close_tokens=think_close_tokens,
+                    think_close_weight=think_close_weight,
                     answer_boost_weight=answer_boost_weight,
                     onpolicy_answer_ce=onpolicy_answer_ce,
                 )
@@ -944,6 +969,11 @@ class MultiSourceLongDataStreamer:
                     kl_w = self._assistant_token_weights(seq, ctx_weight=ctx_weight)
                 if rcl_only_ce:
                     ce_mask = [0.0] * (self.seq_len - 1)
+            if valid_prefix_len is not None and valid_prefix_len < self.seq_len:
+                cut = max(0, valid_prefix_len - 1)
+                for j in range(cut, len(kl_w)):
+                    kl_w[j] = 0.0
+                    ce_mask[j] = 0.0
             return (
                 torch.tensor([seq], dtype=torch.long, device=device),
                 torch.tensor([kl_w], dtype=torch.float32, device=device),
@@ -1261,8 +1291,11 @@ def main() -> None:
     ap.add_argument("--ctx-weight", type=float, default=0.15)
     ap.add_argument("--asst-think-weight", type=float, default=3.0, help="KL weight multiplier across the assistant <think> body")
     ap.add_argument("--single-turn-long-agt", action="store_true", help="Prefer long trajectories and avoid packing multiple EOS-separated conversations at >=64K")
+    ap.add_argument("--align-agt-at-zero", action="store_true", help="Place single-turn AGT trajectories at token index 0 (sink-aligned, clean GDN state) and mask trailing padding")
     ap.add_argument("--think-boost-tokens", type=int, default=0, help="Boost KL weight on first N tokens after <|im_start|>assistant and disable empty <think> in RCL")
     ap.add_argument("--think-boost-weight", type=float, default=8.0, help="KL weight multiplier on <think> initiation tokens")
+    ap.add_argument("--think-close-tokens", type=int, default=0, help="Boost KL weight on the final N reasoning tokens leading directly into </think>")
+    ap.add_argument("--think-close-weight", type=float, default=12.0, help="KL weight multiplier on the </think> closing transition window")
     ap.add_argument("--answer-boost-weight", type=float, default=1.0, help="KL weight multiplier on </think> and post-</think> answer/tool tokens")
     ap.add_argument("--rcl-only-ce", action="store_true", help="Restrict agentic_ce_weight strictly to RCL post-</think> answer payloads (0 CE on AGT/GEN)")
     ap.add_argument("--onpolicy-answer-ce", action="store_true", help="Restrict AGT agentic_ce_weight strictly to [</think> .. <|im_end|>] of on-policy <think> trajectories")
@@ -1450,10 +1483,13 @@ def main() -> None:
                 asst_think_weight=args.asst_think_weight,
                 think_boost_tokens=args.think_boost_tokens,
                 think_boost_weight=args.think_boost_weight,
+                think_close_tokens=args.think_close_tokens,
+                think_close_weight=args.think_close_weight,
                 answer_boost_weight=args.answer_boost_weight,
                 rcl_only_ce=args.rcl_only_ce,
                 onpolicy_answer_ce=args.onpolicy_answer_ce,
                 single_turn_long_agt=args.single_turn_long_agt,
+                align_agt_at_zero=args.align_agt_at_zero,
             )
             last_tag = mod_tag
             targets = x[:, 1:].contiguous()

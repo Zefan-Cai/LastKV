@@ -28,6 +28,16 @@ MODEL_ARCH_PROFILES: Dict[str, Dict[str, float]] = {
         "chunk_size": 2048,
         "sink_tokens": 256,
     },
+    "qwen3.5-9b": {
+        "label": "Qwen3.5-9B (24 GDN + 8 Full -> 1L [L23])",
+        "params_b": 9.0,
+        "full_layers": 8,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "gdn_mib_per_seq": 96.0,
+        "chunk_size": 2048,
+        "sink_tokens": 256,
+    },
     "dense-9b": {
         "label": "Dense 9B (36 Full -> 1L)",
         "params_b": 9.0,

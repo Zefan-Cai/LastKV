@@ -237,3 +237,76 @@ def test_r21_r01_retrofit_mixer_and_r12_analyzers():
     )
     assert len(rep["models"]) >= 1
     assert json.dumps(rep)
+
+
+def test_qwen35_9b_macbook_air_planner_and_zero_align_think_close():
+    from lastkv.integrations.mlx import plan_apple_silicon_memory
+
+    p_bf16 = plan_apple_silicon_memory("16GB MacBook Air", "qwen3.5-9b", weight_quant="q4", kv_quant="bf16")
+    p_fp8 = plan_apple_silicon_memory("16GB MacBook Air", "qwen3.5-9b", weight_quant="q4", kv_quant="fp8")
+    assert p_bf16.fits_model and p_fp8.fits_model
+    assert p_bf16.kv_compression_x == 8.0
+    assert p_bf16.lastkv_max_ctx_tokens >= 524_288
+    assert p_fp8.lastkv_max_ctx_tokens == 1_048_576
+    assert p_bf16.cold_resume_io_speedup_x >= 6.0
+
+    # Verify think-close transition boost & zero-alignment trailing mask logic on token weighting
+    from lastkv.models.qwen3_5.train_qwen3_5_lastkv import MultiSourceLongDataStreamer
+
+    st = object.__new__(MultiSourceLongDataStreamer)
+    st._im_start_id = 10
+    st._im_end_id = 11
+    st._asst_id = 12
+    st._think_start_id = 13
+    st._think_end_id = 14
+    st.eos_id = 2
+    st.seq_len = 128
+    st.arrow_files = []
+    st._jsonl_index = [("dummy", 0)]
+    st.rng = __import__("random").Random(7)
+
+    # user turn + assistant turn with 40 think body tokens (>=32 assistant tokens) + </think> + 4 answer tokens
+    ids = [10, 99, 100, 101, 11, 10, 12, 13] + [50] * 40 + [14, 60, 61, 62, 11]
+    w_next, ce_next = st._assistant_token_weights_and_ce(
+        ids,
+        ctx_weight=1.0,
+        asst_weight=4.0,
+        think_boost_tokens=4,
+        think_boost_weight=6.0,
+        think_close_tokens=5,
+        think_close_weight=14.0,
+        answer_boost_weight=12.0,
+        onpolicy_answer_ce=True,
+    )
+    end_idx = ids.index(14)  # position of </think> in ids -> position end_idx-1 in w_next
+    # Last 5 reasoning tokens leading into </think> must be boosted to 14.0
+    assert all(w_next[j - 1] >= 14.0 for j in range(end_idx - 5, end_idx + 1))
+    # Answer tokens after </think> get CE mask = 1.0, while <think> body gets CE = 0.0
+    assert ce_next[end_idx - 1] == 1.0
+    assert ce_next[end_idx - 3] == 0.0
+
+    # Verify align_agt_at_zero places ids at position 0 and zero-masks all trailing filler tokens
+    st._read_jsonl_record = lambda: (list(ids), None)
+    st._fill_general_ids = lambda n: [77] * n
+    x_t, kl_w_t, ce_w_t, tag = st.sample(
+        device=torch.device("cpu"),
+        sink_tokens=8,
+        chunk_size=16,
+        recall_mix_ratio=0.0,
+        agentic_ratio=1.0,
+        ctx_weight=1.0,
+        asst_think_weight=4.0,
+        think_boost_tokens=4,
+        think_boost_weight=6.0,
+        think_close_tokens=5,
+        think_close_weight=14.0,
+        answer_boost_weight=12.0,
+        onpolicy_answer_ce=True,
+        align_agt_at_zero=True,
+    )
+    assert tag == "AGT"
+    assert x_t[0, : len(ids)].tolist() == ids
+    assert x_t[0, len(ids)].item() == 2  # eos separator right after valid trajectory
+    assert float(kl_w_t[0, len(ids) - 1 :].abs().max().item()) == 0.0
+    assert float(ce_w_t[0, len(ids) - 1 :].abs().max().item()) == 0.0
+    assert float(kl_w_t[0, end_idx - 1].item()) >= 14.0

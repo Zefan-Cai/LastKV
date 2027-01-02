@@ -44,6 +44,16 @@ _PRESET_GGUF_CONFIGS: Dict[str, LastKVGGUFConfig] = {
         rotary_dim=64,
         dyn_rank=64,
     ),
+    "qwen3.5-9b": LastKVGGUFConfig(
+        arch="qwen3_5",
+        model_name="LastKV-Qwen3.5-9B",
+        donor_layer=23,
+        consumer_layers=(3, 7, 11, 15, 19, 27, 31),
+        chunk_size=2048,
+        sink_tokens=256,
+        rotary_dim=64,
+        dyn_rank=64,
+    ),
     "dense-9b": LastKVGGUFConfig(
         arch="qwen3",
         model_name="LastKV-Dense-9B",
