@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Targeted v1.1 Retrofit Data Mixer for LongBench-v2 & ComplexConstraints (R12).
+"""Targeted v1.1 Retrofit Data Mixer for LongBench-v2, ComplexConstraints, R21 & R01.
 
-Generates clean, deterministic synthetic distillation prompts and ground-truth
-verification targets across the three primary failure families identified in
-``docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md``:
-
-  1. ``multihop_table_qa`` (35%): 3-hop cross-document entity linking + dense
-     numerical table aggregation separated by long distractor passages.
-  2. ``strict_rubric_constraints`` (25%): Multi-clause workplace prompts with
-     strict section-ordering requirements and explicit negative-exclusion clauses.
-  3. ``bounded_cot_csp`` (20% + 20% binary-jump): Constraint-satisfaction
-     scheduling and long-log binary-jump search with explicit bounded-CoT
-     early-commit targets to prevent 64K-token thinking overruns.
-
-Example:
-    python scripts/build_multihop_constraint_retrofit_mix.py \
-        --out-jsonl /tmp/lastkv_v1_1_mix.jsonl --num-samples 200 --seed 42
+Generates deterministic synthetic distillation & regression prompts across six targeted families:
+  1. ``multihop_table_qa`` (25%): 3-hop cross-document entity linking + dense numerical tables.
+  2. ``strict_rubric_constraints`` (20%): Strict section-ordering & negative-exclusion clauses.
+  3. ``bounded_cot_csp`` (15%): Bounded-CoT early-commit CSP scheduling.
+  4. ``repeated_entity_state_transitions`` (20%, R21): Multi-lap repeated-entity logs featuring:
+       - double-update querying the FIRST old value (anti-recency bias),
+       - A->B->A rollback restoration across two entities queried jointly,
+       - mixed ISO-8601, Unix-epoch seconds, and relative ("yesterday", "2 hours ago") timestamps,
+       - binary-jump CoT lookup supervision (no frame-by-frame enumeration).
+  5. ``single_unique_recall`` (10%, R21 guardrail): Single-occurrence event lookup tracked
+     separately to guard against ~97% retention regression during temporal-binding training.
+  6. ``early_and_dynamic_tool_call`` (10%, R01): Turn 0-1 early tool invocation + mid-thread
+     dynamic tool-schema updates with explicit ``pinned_full_kv_spans`` character/token markers.
 """
 
 from __future__ import annotations
@@ -30,6 +28,24 @@ from typing import Dict, List
 _DEPARTMENTS = ["Lighting", "Camera", "Sound", "Rigging", "Logistics", "Compliance"]
 _CITIES = ["Seattle", "Denver", "Boston", "Austin", "Chicago", "Portland"]
 _METRICS = ["Gross Margin", "Operating Cash", "Net Backlog", "Unit Yield"]
+
+
+def _format_mixed_timestamp(rng: random.Random, base_epoch: int, offset_sec: int, style: str) -> str:
+    """Render mixed ISO-8601, Unix-epoch, and relative timestamps to prevent format overfitting."""
+    ts = base_epoch + offset_sec
+    if style == "iso":
+        hh = (offset_sec // 3600) % 24
+        mm = (offset_sec // 60) % 60
+        ss = offset_sec % 60
+        return f"2026-11-14T{hh:02d}:{mm:02d}:{ss:02d}Z"
+    if style == "unix":
+        return f"epoch={ts}"
+    mins = max(1, offset_sec // 60)
+    if mins >= 1440:
+        return "yesterday"
+    if mins >= 60:
+        return f"{mins // 60} hours ago"
+    return f"{mins} minutes ago"
 
 
 def _make_multihop_table_sample(rng: random.Random, idx: int, distractor_paras: int = 8) -> Dict:
@@ -69,7 +85,7 @@ def _make_multihop_table_sample(rng: random.Random, idx: int, distractor_paras: 
         + f"\n\n{filler}\n\n"
         f"=== {code_c} (Audit Instruction) ===\n"
         f"Compute the exact Q4 minus Q1 change in {metric} for the subsidiary governing {project}. "
-        f"Output a single JSON object: {{\"subsidiary\": ..., \"delta\": <int>}}."
+        f'Output a single JSON object: {{"subsidiary": ..., "delta": <int>}}.'
     )
     delta = target_val_q4 - target_val_q1
     reference = json.dumps({"subsidiary": subsidiary, "delta": delta})
@@ -169,74 +185,226 @@ def _make_bounded_cot_csp_sample(rng: random.Random, idx: int) -> Dict:
 
 
 def _make_repeated_entity_transition_sample(rng: random.Random, idx: int, n_laps: int = 8) -> Dict:
-    """R21: 8-lap repeated-entity state log with explicit before->after intermediate transitions."""
+    """R21: Multi-lap repeated-entity binding with anti-recency probes (double-update + A->B->A rollback)."""
     entities = ["Table_Alpha", "Table_Bravo", "Table_Cedar", "Table_Delta"]
     items_pool = [
         "ceramic mug", "copper wrench", "green notebook", "silver stapler",
         "brass compass", "blue headset", "glass bottle", "red thermos",
         "amber vial", "steel scissors", "canvas pouch", "quartz watch",
     ]
+    base_epoch = 1794614400 + idx * 100
+    styles = ["iso", "unix", "relative"]
     log_lines: List[str] = []
     intermediate_transitions: List[Dict] = []
-    last_state: Dict[str, tuple[str, int, List[str]]] = {}
-    t_sec = 10
+    entity_history: Dict[str, List[Dict]] = {e: [] for e in entities}
+
+    probe_type = ("double_update_query_first_old", "aba_rollback_dual_entity", "before_after_transition")[idx % 3]
+
+    # Inject structured A->B->A rollback pattern on Table_Alpha & Table_Bravo when selected
+    alpha_orig = rng.sample(items_pool, 3)
+    alpha_mid = rng.sample([x for x in items_pool if x not in alpha_orig], 3)
+    bravo_updated = rng.sample(items_pool, 3)
+
+    t_sec = 60
     for lap in range(1, n_laps + 1):
         for ent in entities:
-            ts = f"{t_sec // 60:02d}:{t_sec % 60:02d}"
-            curr = rng.sample(items_pool, 3)
-            log_lines.append(f"[{ts} | Lap {lap}] {ent}: {', '.join(curr)}")
-            if ent in last_state:
-                p_ts, p_lap, p_val = last_state[ent]
-                intermediate_transitions.append({
-                    "entity": ent,
-                    "prev_lap": p_lap,
-                    "prev_ts": p_ts,
-                    "prev_value": p_val,
-                    "curr_lap": lap,
-                    "curr_ts": ts,
-                    "curr_value": curr,
-                })
-            last_state[ent] = (ts, lap, curr)
-            t_sec += rng.randint(45, 75)
+            style = styles[(lap + entities.index(ent) + idx) % len(styles)]
+            ts_str = _format_mixed_timestamp(rng, base_epoch, t_sec, style)
+            if probe_type == "aba_rollback_dual_entity" and ent == "Table_Alpha":
+                if lap == 2:
+                    curr = list(alpha_orig)
+                elif lap == 4:
+                    curr = list(alpha_mid)
+                elif lap == 7:
+                    curr = list(alpha_orig)  # Explicit A -> B -> A rollback restoration!
+                else:
+                    curr = rng.sample(items_pool, 3)
+            elif probe_type == "aba_rollback_dual_entity" and ent == "Table_Bravo" and lap == 6:
+                curr = list(bravo_updated)
+            else:
+                curr = rng.sample(items_pool, 3)
 
-    target = rng.choice(intermediate_transitions[len(entities) :])
-    prompt = (
-        "Timestamped multi-lap inspection log:\n"
-        + "\n".join(log_lines)
-        + f"\n\nQuery: Using binary timestamp lookup (no frame-by-frame enumeration), "
-        f"report BOTH the previous state (before) and updated state (after) for {target['entity']} "
-        f"at {target['curr_ts']} (Lap {target['curr_lap']}). Output JSON with keys "
-        "entity, prev_ts, before_items, curr_ts, after_items."
-    )
-    reference = json.dumps({
-        "entity": target["entity"],
-        "prev_ts": target["prev_ts"],
-        "before_items": target["prev_value"],
-        "curr_ts": target["curr_ts"],
-        "after_items": target["curr_value"],
-    })
+            log_lines.append(f"[{ts_str} | Lap {lap}] {ent}: {', '.join(curr)}")
+            rec = {"lap": lap, "ts": ts_str, "style": style, "value": curr}
+            if entity_history[ent]:
+                prev = entity_history[ent][-1]
+                intermediate_transitions.append(
+                    {
+                        "entity": ent,
+                        "prev_lap": prev["lap"],
+                        "prev_ts": prev["ts"],
+                        "prev_value": prev["value"],
+                        "curr_lap": lap,
+                        "curr_ts": ts_str,
+                        "curr_value": curr,
+                    }
+                )
+            entity_history[ent].append(rec)
+            t_sec += rng.randint(55, 95)
+
+    if probe_type == "double_update_query_first_old":
+        # Entity updated multiple times, explicitly query the FIRST old value (anti-recency-bias!)
+        ent = "Table_Cedar"
+        first_rec = entity_history[ent][0]
+        latest_rec = entity_history[ent][-1]
+        prompt = (
+            "Mixed-timestamp multi-lap inspection log:\n"
+            + "\n".join(log_lines)
+            + f"\n\nQuery (anti-recency check): {ent} changed across {n_laps} laps. Using binary timestamp jump "
+            f"(do NOT enumerate all frames linearly), report the FIRST original value at {first_rec['ts']} (Lap 1) "
+            f"and contrast it with the final Lap {n_laps} value. Output JSON with keys "
+            "entity, first_ts, first_old_value, latest_value."
+        )
+        reference = json.dumps(
+            {
+                "entity": ent,
+                "first_ts": first_rec["ts"],
+                "first_old_value": first_rec["value"],
+                "latest_value": latest_rec["value"],
+            }
+        )
+    elif probe_type == "aba_rollback_dual_entity":
+        # A->B->A rollback on Table_Alpha interleaved with Table_Bravo update, query BOTH jointly!
+        a_l2 = entity_history["Table_Alpha"][1]
+        a_l4 = entity_history["Table_Alpha"][3]
+        a_l7 = entity_history["Table_Alpha"][6]
+        b_l6 = entity_history["Table_Bravo"][5]
+        prompt = (
+            "Mixed-timestamp multi-lap inspection log:\n"
+            + "\n".join(log_lines)
+            + "\n\nQuery (A->B->A rollback + dual-entity check): Using binary jump lookup (no frame-by-frame scan), "
+            f"verify whether Table_Alpha at Lap 7 ({a_l7['ts']}) rolled back to its Lap 2 state ({a_l2['ts']}) "
+            f"after changing at Lap 4 ({a_l4['ts']}), AND report Table_Bravo's state at Lap 6 ({b_l6['ts']}). "
+            "Output JSON with keys alpha_mid_lap4, alpha_restored_lap7, alpha_matches_lap2, bravo_lap6."
+        )
+        reference = json.dumps(
+            {
+                "alpha_mid_lap4": a_l4["value"],
+                "alpha_restored_lap7": a_l7["value"],
+                "alpha_matches_lap2": a_l7["value"] == a_l2["value"],
+                "bravo_lap6": b_l6["value"],
+            }
+        )
+    else:
+        target = rng.choice(intermediate_transitions[len(entities) :])
+        prompt = (
+            "Mixed-timestamp multi-lap inspection log:\n"
+            + "\n".join(log_lines)
+            + f"\n\nQuery: Using binary timestamp lookup (no frame-by-frame enumeration), "
+            f"report BOTH the previous state (before) and updated state (after) for {target['entity']} "
+            f"at {target['curr_ts']} (Lap {target['curr_lap']}). Output JSON with keys "
+            "entity, prev_ts, before_items, curr_ts, after_items."
+        )
+        reference = json.dumps(
+            {
+                "entity": target["entity"],
+                "prev_ts": target["prev_ts"],
+                "before_items": target["prev_value"],
+                "curr_ts": target["curr_ts"],
+                "after_items": target["curr_value"],
+            }
+        )
+
     return {
-        "id": f"r21_transition_{idx:05d}",
+        "id": f"r21_{probe_type}_{idx:05d}",
         "category": "repeated_entity_state_transitions",
+        "sub_probe": probe_type,
         "prompt": prompt,
         "reference_answer": reference,
         "intermediate_transitions": intermediate_transitions,
         "checks": {
             "n_laps": n_laps,
+            "probe_type": probe_type,
+            "timestamp_styles": ["iso", "unix", "relative"],
+            "binary_jump_cot": True,
             "n_intermediate_supervision_signals": len(intermediate_transitions),
-            "target_entity": target["entity"],
-            "target_ts": target["curr_ts"],
         },
     }
 
 
-def build_targeted_mix(num_samples: int = 100, seed: int = 42, distractor_paras: int = 8) -> List[Dict]:
-    """Generate the R12 + R21 targeted retrofit dataset with deterministic ratios."""
+def _make_single_unique_recall_guardrail(rng: random.Random, idx: int) -> Dict:
+    """R21 guardrail: single-occurrence event lookup tracked separately (~97% retention floor)."""
+    unique_item = f"titanium-caliper-{idx:04d}"
+    target_bay = f"Bay-{rng.randint(10, 99)}"
+    lines = []
+    insert_at = rng.randint(6, 20)
+    for step in range(28):
+        if step == insert_at:
+            lines.append(f"[step={step:03d}] Inspector logged unique artifact {unique_item} stored at {target_bay}.")
+        else:
+            lines.append(
+                f"[step={step:03d}] Routine corridor scan passed near sector {rng.choice(_CITIES)} "
+                f"(ticket #{rng.randint(1000, 9999)})."
+            )
+    prompt = (
+        "Single-pass warehouse log:\n"
+        + "\n".join(lines)
+        + f"\n\nWhere is {unique_item} located? Reply with JSON {{\"location\": \"...\"}}."
+    )
+    return {
+        "id": f"r21_unique_guard_{idx:05d}",
+        "category": "single_unique_recall",
+        "prompt": prompt,
+        "reference_answer": json.dumps({"location": target_bay}),
+        "checks": {
+            "guardrail_metric": "single_unique_recall",
+            "expected_location": target_bay,
+        },
+    }
+
+
+def _make_early_and_dynamic_tool_sample(rng: random.Random, idx: int) -> Dict:
+    """R01: Turn 0-1 early tool-call + mid-thread dynamic tool schema injection (BFCL gap fix)."""
+    repo = f"org/service-{rng.randint(10, 99)}"
+    ticket = f"INC-{rng.randint(1000, 9999)}"
+    new_tool = f"fetch_audit_trail_{idx % 5}"
+    tool_header = (
+        "<tools>\n"
+        '[{"name": "get_service_status", "parameters": {"repo": "string"}},\n'
+        ' {"name": "list_open_incidents", "parameters": {"repo": "string"}}]\n'
+        "</tools>"
+    )
+    injected_tool_block = (
+        "<tools>\n"
+        f'[{{"name": "{new_tool}", "parameters": {{"ticket_id": "string", "include_diff": "boolean"}}}}]\n'
+        "</tools>"
+    )
+    prompt = (
+        f"System:\n{tool_header}\n\n"
+        f"User (Turn 0): Check status for {repo} immediately using the registered tool.\n"
+        f'Assistant (Turn 0): <tool_call>{{"name": "get_service_status", "arguments": {{"repo": "{repo}"}}}}</tool_call>\n'
+        f'Tool (Turn 0): {{"repo": "{repo}", "healthy": false, "active_ticket": "{ticket}"}}\n\n'
+        f"System (Turn 1 dynamic schema update):\n{injected_tool_block}\n"
+        f"User (Turn 1): A new tool `{new_tool}` was just enabled. Call it for `{ticket}` with `include_diff=true`."
+    )
+    reference = json.dumps({"name": new_tool, "arguments": {"ticket_id": ticket, "include_diff": True}})
+    span0_start = prompt.index(tool_header)
+    span1_start = prompt.index(injected_tool_block)
+    return {
+        "id": f"r01_dynamic_tool_{idx:05d}",
+        "category": "early_and_dynamic_tool_call",
+        "prompt": prompt,
+        "reference_answer": reference,
+        "checks": {
+            "turn0_tool_called": "get_service_status",
+            "turn1_dynamic_tool": new_tool,
+            "pinned_char_spans": [
+                [span0_start, span0_start + len(tool_header)],
+                [span1_start, span1_start + len(injected_tool_block)],
+            ],
+        },
+    }
+
+
+def build_targeted_mix(num_samples: int = 120, seed: int = 42, distractor_paras: int = 8) -> List[Dict]:
+    """Generate the combined R12 + R21 + R01 targeted retrofit dataset with deterministic ratios."""
     rng = random.Random(seed)
-    n_multihop = max(1, int(round(num_samples * 0.35)))
-    n_rubric = max(1, int(round(num_samples * 0.25)))
-    n_csp = max(1, int(round(num_samples * 0.20)))
-    n_trans = max(1, num_samples - n_multihop - n_rubric - n_csp)
+    n_multihop = max(1, int(round(num_samples * 0.25)))
+    n_rubric = max(1, int(round(num_samples * 0.20)))
+    n_csp = max(1, int(round(num_samples * 0.15)))
+    n_trans = max(3, int(round(num_samples * 0.20)))
+    n_unique = max(1, int(round(num_samples * 0.10)))
+    n_tools = max(1, num_samples - n_multihop - n_rubric - n_csp - n_trans - n_unique)
 
     samples: List[Dict] = []
     for i in range(n_multihop):
@@ -247,13 +415,17 @@ def build_targeted_mix(num_samples: int = 100, seed: int = 42, distractor_paras:
         samples.append(_make_bounded_cot_csp_sample(rng, i))
     for i in range(n_trans):
         samples.append(_make_repeated_entity_transition_sample(rng, i))
+    for i in range(n_unique):
+        samples.append(_make_single_unique_recall_guardrail(rng, i))
+    for i in range(n_tools):
+        samples.append(_make_early_and_dynamic_tool_sample(rng, i))
 
     rng.shuffle(samples)
     return samples[:num_samples]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build R12 targeted multi-hop & constraint retrofit mix.")
+    parser = argparse.ArgumentParser(description="Build R12+R21+R01 targeted retrofit mix.")
     parser.add_argument("--out-jsonl", type=str, required=True, help="Output JSONL file path.")
     parser.add_argument("--num-samples", type=int, default=300, help="Total synthetic samples to generate.")
     parser.add_argument("--distractor-paras", type=int, default=8, help="Distractor paragraphs per multi-hop doc.")
@@ -273,7 +445,7 @@ def main() -> None:
     counts: Dict[str, int] = {}
     for s in samples:
         counts[s["category"]] = counts.get(s["category"], 0) + 1
-    print(f"Wrote {len(samples)} R12 retrofit samples to {args.out_jsonl}: {counts}")
+    print(f"Wrote {len(samples)} R12+R21+R01 retrofit samples to {args.out_jsonl}: {counts}")
 
 
 if __name__ == "__main__":

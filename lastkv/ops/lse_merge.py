@@ -91,7 +91,7 @@ if _TRITON_AVAILABLE:
         LSE2_ptr,
         O_out_ptr,
         LSE_out_ptr,
-        Q: tl.constexpr,
+        Q,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
@@ -171,7 +171,7 @@ if _TRITON_AVAILABLE:
         LSE3_ptr,
         O_out_ptr,
         LSE_out_ptr,
-        Q: tl.constexpr,
+        Q,
         H: tl.constexpr,
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
@@ -372,6 +372,29 @@ def _pytorch_merge_lse_3way(
     return (c1 + c2 + c3).to(orig_dtype), lse_out
 
 
+def _select_lse_triton_meta(device: torch.device, block_d: int, n_rows: int) -> tuple[int, int, int]:
+    """Select `(BLOCK_R, num_warps, num_stages)` tuned for Blackwell SM100/SM120, Hopper SM90, and Ampere/Turing.
+
+    Cached by `(device.index, block_d)` without calling any GPU sync so CUDA Graph capture never breaks.
+    """
+    major, _minor = torch.cuda.get_device_capability(device)
+    if major >= 10:
+        # Blackwell (SM100 / SM120, e.g., RTX 5090 / RTX PRO 6000 / B200): smaller row tiles + higher stages
+        # maximize CTA occupancy for low-concurrency decode (`B=1..8`) while hiding HBM/GDDR7 latency.
+        block_r = 4 if n_rows <= 64 else (8 if n_rows <= 512 else 16)
+        num_warps = 2 if block_d <= 128 else 4
+        num_stages = 3
+    elif major == 9:
+        block_r = 8 if n_rows <= 128 else 16
+        num_warps = 4 if block_d <= 128 else 8
+        num_stages = 3
+    else:
+        block_r = 16
+        num_warps = 4 if block_d <= 128 else 8
+        num_stages = 2
+    return block_r, num_warps, num_stages
+
+
 def merge_lse_2way(
     o1: torch.Tensor,
     lse1: torch.Tensor,
@@ -412,8 +435,8 @@ def merge_lse_2way(
                 out_t = torch.empty_like(o1_c)
                 lse_out = torch.empty((B, H, S_q), device=o1_c.device, dtype=torch.float32)
             n_rows = B * H * S_q
-            BLOCK_R = 16
             BLOCK_D = triton.next_power_of_2(D)
+            BLOCK_R, num_warps, num_stages = _select_lse_triton_meta(o1_c.device, BLOCK_D, n_rows)
             scale_o1 = v_scale is not None
             vs = v_scale.contiguous() if scale_o1 else o1_c
             grid = (triton.cdiv(n_rows, BLOCK_R),)
@@ -432,7 +455,8 @@ def merge_lse_2way(
                 BLOCK_D=BLOCK_D,
                 SCALE_O1=scale_o1,
                 BLOCK_R=BLOCK_R,
-                num_warps=4 if BLOCK_D <= 128 else 8,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
             return out_t, lse_out
 
@@ -443,6 +467,7 @@ def merge_lse_2way(
             if lse_out.size(-1) > Q:
                 lse_out[..., Q:].zero_()
             BLOCK_D = triton.next_power_of_2(D)
+            _, num_warps, num_stages = _select_lse_triton_meta(o1.device, BLOCK_D, B * Q * H)
             grid = (B * Q, H)
             _triton_merge_2way_bshd_kernel[grid](
                 o1,
@@ -451,7 +476,7 @@ def merge_lse_2way(
                 lse2,
                 o_out,
                 lse_out,
-                Q=Q,
+                Q,
                 H=H,
                 D=D,
                 BLOCK_D=BLOCK_D,
@@ -476,7 +501,8 @@ def merge_lse_2way(
                 stride_lob=lse_out.stride(0),
                 stride_loh=lse_out.stride(1),
                 stride_loq=lse_out.stride(2),
-                num_warps=4 if BLOCK_D <= 128 else 8,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
             return o_out, lse_out
 
@@ -519,6 +545,7 @@ def merge_lse_3way(
         if lse_out.size(-1) > Q:
             lse_out[..., Q:].zero_()
         BLOCK_D = triton.next_power_of_2(D)
+        _, num_warps, num_stages = _select_lse_triton_meta(o1.device, BLOCK_D, B * Q * H)
         grid = (B * Q, H)
         _triton_merge_3way_bshd_kernel[grid](
             o1,
@@ -529,7 +556,7 @@ def merge_lse_3way(
             lse3,
             o_out,
             lse_out,
-            Q=Q,
+            Q,
             H=H,
             D=D,
             BLOCK_D=BLOCK_D,
@@ -561,7 +588,8 @@ def merge_lse_3way(
             stride_lob=lse_out.stride(0),
             stride_loh=lse_out.stride(1),
             stride_loq=lse_out.stride(2),
-            num_warps=4 if BLOCK_D <= 128 else 8,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         return o_out, lse_out
 

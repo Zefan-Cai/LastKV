@@ -15,12 +15,16 @@
 2. **Autoregressive Video Generation (`lastkv.models.video_h3`)** — `LastKV-H3` (`50L → 1L`, `33.12B` params, **TP=1..8**, zero-allocation Triton + Hopper cuDNN inference, `sample_kv` autoregressive sampler, V-scale calibration `calibrate_h3_v_scale`, and full **Hybrid Forcing** `LastKVH3HybridForcingTrainer` with `local_prev`, `local_sink`, and chunk-wise Ulysses CP)
 3. **Language & Multimodal Models (`lastkv.models.llm_base`, `lastkv.models.hf_retrofit`, `lastkv.models.qwen4`, `lastkv.integrations.vllm`)** —
    - **From-Scratch Pretraining & Inference**: `RecurrentLastKV` + `FastRecurrentLastKV` (`Split-DAG` / `Layer-Major`, packed `varlen`, `O(1)` ring-buffer decode, FSDP2 + Ulysses CP)
-   - **Post-Training `N → 1L` Retrofit**: Universal HuggingFace CausalLM `retrofit_hf_causal_lm` + universal **`lastkv retrofit` CLI** (`lastkv/cli.py`, auto-detecting pure vs. Hybrid GDN/Mamba/Sliding-Window topologies) + **`LastKV-Qwen3.5-4B` (`24 GDN + 8 Full → 1L [L23]`, `-87.5%` KV)** + full `LastKV-Qwen4-Preview` (`10L → 1L` `[L27]`) Hopper SFT / Deep-Chunk KL / Same-Weight OPD-RL / White-Box Merge stack + opt-in **vLLM V1** serving plugin (`lastkv-patch-vllm`) + **SGLang RadixAttention PoC** (`lastkv.integrations.sglang`) + **Apple Silicon MLX / `llama.cpp` Engine Spec** + **Golden Parity `.safetensors` Suite**.
+   - **Post-Training `N → 1L` Retrofit**: Universal HuggingFace CausalLM `retrofit_hf_causal_lm` + universal **`lastkv retrofit` CLI** (`lastkv/cli.py`, auto-detecting pure vs. Hybrid GDN/Mamba/Sliding-Window topologies) + **`LastKV-Qwen3.5-4B` (`24 GDN + 8 Full → 1L [L23]`, `-87.5%` KV)** + full `LastKV-Qwen4-Preview` (`10L → 1L` `[L27]`) Hopper SFT / Deep-Chunk KL / Same-Weight OPD-RL / White-Box Merge stack + opt-in **vLLM V1** serving plugin (`lastkv-patch-vllm`) + **SGLang RadixAttention PoC** (`lastkv.integrations.sglang`) + **Full-Model Apple Silicon MLX (`lastkv.integrations.mlx`) & Ollama / GGUF v3 Bundle Exporter (`lastkv.integrations.ollama`, [`docs/OLLAMA_AND_MLX_GUIDE.md`](docs/OLLAMA_AND_MLX_GUIDE.md))** + **Fused `FP8-K / INT4-V` Split-K Decode** + **Golden Parity `.safetensors` Suite**.
 
 ---
 
 ## What's New
 
+- **`v0.3.1` (2027-01-02)** — **Apple Silicon MLX Full-Model, Ollama / GGUF v3, Asymmetric `FP8-K / INT4-V` H100 Kernel & Roadmap Wave-4** ([Release Notes](https://github.com/Zefan-Cai/LastKV/releases/tag/v0.3.1) · [Changelog](CHANGELOG.md)):
+  - **Apple Silicon MLX & Ollama / GGUF v3 (`docs/OLLAMA_AND_MLX_GUIDE.md`)**: Full-model `LastKVMLXTransformer` + `> 2*C` rollback-safe cache + `16GB–128GB` Mac unified-memory planner (`scripts/convert_lastkv_to_mlx.py`), plus zero-dependency GGUF v3 adapter exporter & hardware-tuned Ollama `Modelfile` CLI (`scripts/export_ollama_bundle.py`).
+  - **Asymmetric `FP8-K / INT4-V` GQA-Grouped Split-K Decode (`lastkv.ops.fused_fp8k_int4v_decode`)**: **`25.86×`** total global KV compression (`396 MiB` @ `512K`), **`1.034×` faster than BF16 SDPA** at `B=16 × 128K` on H100 (`1.444 ms`, `max_abs_err <= 1.5e-5`), and **flat `32K → 512K` RoPE needle retrieval** matching FP32 oracle at every length ([§4.6](benchmarks/README.md#46-asymmetric-fp8-k--int4-v-split-k-decode-r06--operating-envelope-crossover-r04)).
+  - **Blackwell (`SM100/SM120`) CUDA-Graph LSE + v1.1 Retrofit Diagnostics**: CUDA-Graph-safe `merge_lse_2way`, `TP=2/TP=4` replicated-QSA tests, 3-seed LongBench-v2 failure JSONL & `perfbench kl` `suite_d` bucket auditor, adaptive chunk-size ablation, and Community Engine Integrations status matrix.
 - **`v0.3.0` (2027-01-02)** — **Speedups, Real-World H100 Serving Benchmarks & Broad Hardware Support** ([Release Notes](https://github.com/Zefan-Cai/LastKV/releases/tag/v0.3.0) · [Changelog](CHANGELOG.md)):
   - **Real-world multimodal/agent serving (`ninehills/llm-perf-bench` `lite5x`, `1× & 8× H100`)**: **`2.54×–3.14×`** hybrid KV pool capacity (`274K → 861K tok/GPU`), **`2.0×` higher full-SLA concurrency** (`C=16` vs `C=8`), **`2.87×` lower P95 TTFT (`5,449 → 1,899 ms`)**, **`+12.0%` throughput under KV pressure**, and **`Top-20 KL = 0.0055` / `96.32%` Top-1 agreement** ([details](benchmarks/README.md#45-real-world-heterogeneous-vlm--agent-serving-ninehillsllm-perf-bench-lite5x-1-8-h100-80gb)).
   - **New fast kernels**: Hopper WGMMA cross-head Partial-RoPE FlashAttention (`xh_flash_attn`), recompile-free tiled LSE merge (`merge_lse_2way_tiled_diff`) & Split-DAG `sliding_1c_fullseq_attn`, and zero-copy `StaticAKVHistoryBuffer` for `LastKV-H3` video generation.
@@ -36,11 +40,12 @@ Quick reference addressing common architecture, licensing, memory, and evaluatio
 
 | Topic | Exact Fact |
 | :--- | :--- |
-| **GPU Weight Footprint (`LastKV-Qwen4-Preview`)** | **~70 GB BF16 / ~35 GB FP8 / ~20 GB INT4** GPU-resident (`35B` active MoE). The `113.83 GB` HF BF16 disk size includes Qwen4's `~41 GB` CPU-staged `ple_embedding.ngram_embedding` (`20.48B` n-gram table), which stays in host RAM during serving. |
+| **GPU Weight Footprint (`LastKV-Qwen4-Preview`)** | **~70 GB BF16 (`~66.4 GiB` in vLLM) / ~35 GB FP8 / ~20 GB INT4** GPU-resident (`35B` active MoE). The `113.83 GB` HF BF16 disk size includes Qwen4's `~41 GB` CPU-staged `ple_embedding.ngram_embedding` (`20.48B` n-gram table), which stays in host RAM during serving. |
+| **Global KV vs. Hybrid Total KV Pool (`1× H100`)** | **Global Full-Attn KV** shrinks **`10.0×` (`20 → 2 KiB/tok` BF16)** and **`25.6×` (`~0.78 KiB/tok`)** with asymmetric `FP8-K + INT4-V`. On `1× H100 80GB`: in **BF16 weights** (`~66.4 GiB`, leaving `~6.8 GiB` free HBM), vLLM's total hybrid KV token pool (accounting for fixed `30` GDN recurrent-state pages + `9` local-window pages) expands **`2.54×` BF16 (`274K → 697K` tok/GPU)** and **`3.14×` FP8 KV (`861K` tok/GPU)**; with **FP8/INT4 weights (`~20–35 GiB`)**, `~35–40 GiB` remains for KV+GDN, unlocking **`30–32` concurrent `256K` streams** (`6 → 32` concurrency). |
 | **Dual License Boundary (Code vs. Weights)** | **Code**: Core LastKV library (`lastkv/`, `examples/`, `benchmarks/`, `tests/`) is **MIT Licensed** ([`LICENSE`](LICENSE)); opt-in vLLM overlay files under `lastkv/integrations/vllm/qwen4_overlay/` retain upstream **Apache-2.0** headers. **Weights**: Retrofitted model checkpoints inherit their respective **upstream base-model weight licenses** (distinct from MIT code). |
 | **Transient Consumer Scratchpad (Local Window)** | Consumer full-attention layers keep a bounded local window (`C = 2048` + `sink = 256`), costing **~36 MiB/seq** active (`~72 MiB/seq` with `bs = 2048` APC-safe 2-block window), **capped at ~288 MiB** at `max_batched_tokens = 16K` (`B = 8` active sequences) — strictly `O(1)` independent of context length (`128K`–`1M`). |
 | **Donor/Consumer Topology & Global KV Compression** | **Qwen4 (`40` layers = `30` GDN + `10` Full Attn)**: single shared donor is **`L27`** (7th full-attention layer, 0-indexed); both earlier (`L3, L7, L11, L15, L19, L23`) and trailing (`L31, L35, L39`) full-attention layers are **consumers** (`20 → 2 KiB/tok` BF16, **`-90.0%` / `10.0×`**). **Qwen3.5-4B (`8L → 1L [L23]`)**: `32 → 4 KiB/tok` BF16 (**`-87.5%` / `8.0×`**). All `30` / `24` GDN layers keep their fixed `O(1)` recurrent state. |
-| **RULER Scope (`32K–512K Full` vs `1M Core-5`)** | **32K–128K** (`Full-144`): Core-5 `99.79% vs 100.00%`, All-6 `94.3% vs 95.1%`. **256K** (`Core-5`): `100.00% tie`. **512K** (`Core-5`): `98.75% vs 100.00%`. **1M (`~956K` tok, `Full-48`)**: All-6 **`94.79% vs 91.15% (+3.65 pp)`**, Core-5 `98.75% vs 99.38%` (note: Core-5 excludes `vt`, so 1M Core-5 is reported separately from 32K–512K Full All-6). |
+| **RULER Scope & `perfbench kl` Bucket Transparency** | **RULER**: `32K–128K` (`Full-144`) Core-5 `99.79% vs 100.00%`, All-6 `94.3% vs 95.1%`; `256K` (`Core-5`) `100.00% tie`; `512K` (`Core-5`) `98.75% vs 100.00%`; `1M` (`~956K` tok, `Full-48`) All-6 **`94.79% vs 91.15% (+3.65 pp)`**, Core-5 `98.75% vs 99.38%`. **`perfbench kl` (`ea44dc3`, 13/15 valid)**: global `Top-20 KL = 0.0055 / Top-1 = 96.32%` (`reasoning k3 = 0.0032 / Top-1 = 98.73%`, `image_chat k3 = 0.0072 / Top-1 = 97.84%`, vs. `long_context k3 = 0.1865 / Top-1 = 89.83%`); stacking `FP8 KV` adds only `+0.0009` Top-20 KL (`agent_vision 0/2` due to upstream tool+image replay drift, audited in `scripts/audit_perfbench_kl_buckets.py`). |
 | **Post-Training Retrofit vs Zero-Shot** | LastKV is **not** a zero-shot weightless inference plugin: retrofitting a pretrained model uses **`<0.1%` pretraining compute** (Same-Weight `Full-KV → 1-KV` Deep-Chunk KL + optional OPD-RL) to train zero-KV-overhead `DualSubspaceAdapter` projections. Released weights on Hugging Face are ready to run out of the box. |
 | **Single-Stream (`B=1`) vs. Concurrent Serving** | LastKV unlocks `1M` BF16 `B=1` on `1× H100` (`117.37 tok/s`) and `6×` iso-SLO concurrency at `128K`, while `S <= 2048` short prompts bypass donor attention natively (`0%` LastKV tax). For mid-thread dynamic tool schemas, optional `pinned_full_kv_spans` pins `<tools>...</tools>` in full KV. |
 
@@ -219,6 +224,19 @@ lastkv retrofit --model Qwen/Qwen3.5-4B --chunk-size 2048 --inspect
 
 ## Ecosystem, Engine Parity, Quantization & Research Docs
 
+### Engine & Community Integrations Status Matrix (`R25`)
+
+All official and community engine integrations share the same deterministic numerical verification kit: **[`tests/golden_parity/`](tests/golden_parity/)** (`5/5` `.safetensors` fixtures, `<= 1e-4`) and **[`docs/qwen4_vllm_v1_boundary_reference_trace.json`](docs/qwen4_vllm_v1_boundary_reference_trace.json)** (`3072/5120` cross-chunk logit traces).
+
+| Engine / Runtime | Track | Status | Key Artifact / Notes |
+| :--- | :---: | :---: | :--- |
+| **vLLM V1 (`0.35.0` & `0.36.0`)** | Official | ✅ Production Verified | `lastkv-patch-vllm --apply --target auto` (`TP=1..4`, BF16/FP8 KV, `1M` `1×H100`, `pinned_full_kv_spans`, [`docs/VLLM_UPSTREAM_RFC.md`](docs/VLLM_UPSTREAM_RFC.md)) |
+| **Apple Silicon MLX (`mlx.core`)** | Official + PR #13 | ✅ Full-Model + Planner | [`lastkv/integrations/mlx/`](lastkv/integrations/mlx/) · `examples/mlx_lastkv/run_mlx_full_model.py` · `scripts/convert_lastkv_to_mlx.py` (`5/5` Golden Parity) |
+| **Ollama / `llama.cpp` (GGUF v3)** | Official + Community | ✅ GGUF Exporter & Ring Fix | [`lastkv/integrations/ollama/`](lastkv/integrations/ollama/) · `scripts/export_ollama_bundle.py` · [`examples/llamacpp/fix_consumer_ring_rollback.md`](examples/llamacpp/fix_consumer_ring_rollback.md) |
+| **SGLang RadixAttention** | Official PoC | ✅ Verified PoC | [`lastkv/integrations/sglang/radix_lastkv_cache.py`](lastkv/integrations/sglang/radix_lastkv_cache.py) (`10×` Radix pool) |
+| **ComfyUI (Video DiT)** | Official | ✅ Verified Nodes | [`lastkv/integrations/comfyui/nodes.py`](lastkv/integrations/comfyui/nodes.py) (`MAGI-2` / `Wan` / `LastKV-H3`) |
+| **Community Engines (`Basalt #5659`, `Haro`, `WayraLLM`, `Strata`, `b-line`, `Tensorfold`)** | Community | 🚧 Tracking Parity Spec | Implement against [`docs/ENGINE_PARITY_SPEC.md`](docs/ENGINE_PARITY_SPEC.md) + `scripts/verify_golden_parity.py` |
+
 | Guide / Tool | Scope | Key Artifact / Verification |
 | :--- | :--- | :--- |
 | **Golden Parity Suite (5 Fixtures)** | Numerical `< 1e-4` spec for third-party engines (`llama.cpp`, `MLX`, `Basalt`, `WayraLLM`, `Haro`, `Strata`, `b-line`) | [`docs/ENGINE_PARITY_SPEC.md`](docs/ENGINE_PARITY_SPEC.md) · [`scripts/verify_golden_parity.py`](scripts/verify_golden_parity.py) |
@@ -266,6 +284,8 @@ LastKV/
 │   │   └── qwen4/                 # LastKV-Qwen4-Preview Hopper SFT, OPD-RL, FP8 U1 sync, vLLM export & nullspace merge
 │   ├── integrations/
 │   │   ├── vllm/                  # Opt-in vLLM V1 3-mode Qwen4 overlay, CLI & 1-command smoke test (`smoke.py`)
+│   │   ├── mlx/                   # Full-model Apple Silicon MLX (`mlx.core`) Transformer, rollback-safe cache & Mac memory planner
+│   │   ├── ollama/                # Dependency-free GGUF v3 adapter/metadata exporter & hardware-tuned Ollama Modelfile builder
 │   │   ├── sglang/                # SGLang RadixAttention 1-layer historical KV pool PoC (`radix_lastkv_cache.py`)
 │   │   └── comfyui/               # Generic Video DiT (`MAGI-2`/`Wan`/`H3`) ComfyUI custom nodes (`nodes.py`)
 │   └── train/                     # Autograd ops, gate annealing, DeepChunkKLDistillLoss, OPD-RL & router policies

@@ -3,6 +3,26 @@
 All notable changes to **LastKV** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2027-01-02
+
+### Added — Apple Silicon MLX Full-Model, Ollama / GGUF v3, Asymmetric `FP8-K / INT4-V` & Roadmap Wave-4
+- **Full-Model Apple Silicon MLX Integration (`lastkv.integrations.mlx`, `R07`)**:
+  - End-to-end multi-layer `LastKVMLXTransformer`, rollback-safe `BoundedConsumerKVState` (`> 2*C` multi-turn `--think` exact rollback parity), `LastKVMLXSharedCache`, and `retrofit_mlx_lm_model` running natively on `mlx.core` with automatic NumPy CI fallback (`examples/mlx_lastkv/run_mlx_full_model.py`).
+  - Realistic unified-memory Apple Silicon capacity planner (`plan_apple_silicon_memory` for `16GB MacBook Air` through `128GB Mac Studio`, showing `dense-9b` jumping `47K → 1M` cap on `16GB` Air with `27.5×` smaller `256K` KV snapshots) and 4-bit/8-bit `mlx_lm.convert` bundle prep (`scripts/convert_lastkv_to_mlx.py`).
+- **Ollama & GGUF v3 Integration (`lastkv.integrations.ollama`, `R07` / `R23`)**:
+  - Zero-dependency GGUF v3 binary adapter & canonical `<arch>.lastkv.*` metadata exporter/inspector (`lastkv/integrations/ollama/gguf_export.py`), hardware-aware Ollama `Modelfile` builder (`lastkv/integrations/ollama/modelfile.py`), one-command CLI (`scripts/export_ollama_bundle.py`), and end-to-end guide (`docs/OLLAMA_AND_MLX_GUIDE.md`) including `8 GB – 32 GB` consumer GPU tuning (`R26`).
+- **GQA-Grouped Tensor-Core `FP8-K / INT4-V` Split-K Decode Kernel (`lastkv.ops.fused_fp8k_int4v_decode`, `R06`)**:
+  - Compresses the shared donor KV layer `2,048 → 792 B/tok` (`2.59×` vs `1-KV BF16`, **`25.86×`** vs `10L Full-KV BF16`, `396 MiB` @ `512K`).
+  - Verified on `NVIDIA H100 80GB HBM3` (`scripts/bench_fp8k_int4v_h100.py`, `benchmarks/results/roadmap_2026/r06_fp8k_int4v_h100.json`): **`1.4444 ms` vs `1.4931 ms` BF16 SDPA (`1.034×` faster)** at `B=16 × 128K` (`1,150 GB/s`, `max_abs_err <= 1.5e-5`), and **100% flat RoPE needle retrieval across `32K → 512K`** (matching FP32 oracle at every length, `cos = 0.9941–0.9950`).
+- **Blackwell (`SM100/SM120`) & CUDA-Graph-Safe 2-Way LSE Merge (`lastkv.ops.lse_merge`, `R04`)**:
+  - Added compute-capability-aware Triton tuning (`_select_lse_triton_meta` for `SM100/SM120`, `SM90`, `SM75–86`) and runtime `Q` (non-`tl.constexpr`) for CUDA-Graph capture/replay safety, plus the `(Context × Concurrency)` crossover decision matrix in [`benchmarks/README.md`](benchmarks/README.md#46-asymmetric-fp8-k--int4-v-split-k-decode-r06--operating-envelope-crossover-r04).
+- **v1.1 Retrofit Data Mixer, Failure Audit & `TP=2/TP=4` Regression Suites (`R01`, `R09`, `R12`, `R21`, `R24`, `R25`, `R26`)**:
+  - Extended `scripts/build_multihop_constraint_retrofit_mix.py` with `double_update_query_first_old`, `aba_rollback_dual_entity`, mixed timestamps, `single_unique_recall` guardrail, and `early_and_dynamic_tool_call` (Turn 0–1 + dynamic schema injection + `pinned_char_spans`).
+  - Published 3-seed sanitized LongBench-v2 failure records (`benchmarks/evals/failure_cases_longbench_v2.jsonl`), combinatorial multi-label analyzer (`scripts/analyze_failure_cases_jsonl.py`), and `perfbench kl` `suite_d` bucket/gate auditor (`scripts/audit_perfbench_kl_buckets.py`), plus explicit `suite_d.gate` transparency note in `benchmarks/README.md §4.5`.
+  - Added `tests/test_tp2_replicated_qsa.py` (`TP=2` & `TP=4` replicated-KV parity), `tests/test_mlx_ollama_and_roadmap_wave4.py`, `research/ablations/adaptive_chunk_size_ablation.py`, and the **Engine & Community Integrations Matrix** in `README.md`.
+
+---
+
 ## [0.3.0] - 2027-01-02
 
 ### Added — Kernels, Serving Speedups & Multimodal Benchmarks

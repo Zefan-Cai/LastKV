@@ -8,6 +8,12 @@ from lastkv.ops.elementwise import (
     fused_silu_mul,
     quant_fp8_per_tensor_triton,
 )
+from lastkv.ops.fused_fp8k_int4v_decode import (
+    FP8KInt4VKVCache,
+    dequantize_fp8k_int4v,
+    fused_fp8k_int4v_splitk_decode,
+    quantize_fp8k_int4v,
+)
 from lastkv.ops.lse_merge import merge_lse_2way, merge_lse_3way
 from lastkv.ops.multi_zone_attn import (
     SlidingThreeZoneFlashAttnFunc,
@@ -44,6 +50,10 @@ __all__ = [
     "fused_sigmoid_mul",
     "quant_fp8_per_tensor_triton",
     "copy_payload_inplace_verify",
+    "FP8KInt4VKVCache",
+    "quantize_fp8k_int4v",
+    "dequantize_fp8k_int4v",
+    "fused_fp8k_int4v_splitk_decode",
     "merge_lse_2way",
     "merge_lse_3way",
     "merge_lse_2way_tiled",

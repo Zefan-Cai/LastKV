@@ -22,10 +22,12 @@ from transformers import AutoTokenizer
 from lastkv.models.qwen3_5 import load_lastkv_qwen3_5
 
 
-def fake_quant_kv(x: torch.Tensor, mode: str) -> torch.Tensor:
-    """Apply exact FP8 (E4M3 per-tensor/head) or symmetric INT4 (group=32) quant-dequant."""
+def fake_quant_kv(x: torch.Tensor, mode: str, *, is_value: bool = False) -> torch.Tensor:
+    """Apply exact FP8 (E4M3 per-tensor/head), symmetric INT4 (g32/g64), or asymmetric FP8-K/INT4-V."""
     if mode == "bf16":
         return x
+    if mode == "fp8k_int4v":
+        return fake_quant_kv(x, "int4_g64" if is_value else "fp8")
     if mode == "fp8":
         if hasattr(torch, "float8_e4m3fn"):
             scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 448.0
@@ -34,9 +36,10 @@ def fake_quant_kv(x: torch.Tensor, mode: str) -> torch.Tensor:
         # Fallback 8-bit uniform
         scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 127.0
         return (torch.round(x.float() / scale.float()).clamp(-127, 127) * scale.float()).to(x.dtype)
-    if mode == "int4":
+    if mode in ("int4", "int4_g64"):
+        grp = 64 if mode == "int4_g64" else 32
         orig_shape = x.shape
-        flat = x.float().reshape(-1, 32)
+        flat = x.float().reshape(-1, grp)
         scale = flat.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 7.0
         q = torch.round(flat / scale).clamp(-8, 7)
         return (q * scale).reshape(orig_shape).to(x.dtype)
@@ -62,7 +65,11 @@ def _eval_nll_and_needle(
     orig_write = StaticLastKVCache.write_donor
 
     def _quant_write_donor(self, k_new: torch.Tensor, v_new: torch.Tensor):
-        return orig_write(self, fake_quant_kv(k_new, kv_mode), fake_quant_kv(v_new, kv_mode))
+        return orig_write(
+            self,
+            fake_quant_kv(k_new, kv_mode, is_value=False),
+            fake_quant_kv(v_new, kv_mode, is_value=True),
+        )
 
     StaticLastKVCache.write_donor = _quant_write_donor  # type: ignore[method-assign]
     rng = random.Random(seed)
@@ -102,7 +109,7 @@ def _eval_nll_and_needle(
     finally:
         StaticLastKVCache.write_donor = orig_write  # type: ignore[method-assign]
 
-    bits = {"bf16": 16, "fp8": 8, "int4": 4}[kv_mode]
+    bits = {"bf16": 16.0, "fp8": 8.0, "fp8k_int4v": 6.25, "int4": 4.5}[kv_mode]
     # Qwen3.5-4B 1-KV donor: 1 layer x 2 (K,V) x 4 kv_heads x 256 head_dim = 2048 values/tok
     # Qwen4-Preview 1-KV donor: 1 layer x 2 (K,V) x 2 kv_heads x 256 head_dim = 1024 values/tok
     q35_1m_mib = (1048576 * 2048 * (bits / 8.0)) / (1024**2)
@@ -131,7 +138,7 @@ def main() -> None:
     model = load_lastkv_qwen3_5(args.model_path, device=device, dtype=torch.bfloat16).eval()
 
     rows = []
-    for mode in ("bf16", "fp8", "int4"):
+    for mode in ("bf16", "fp8", "fp8k_int4v", "int4"):
         row = _eval_nll_and_needle(model, tok, mode, ctx_len=args.ctx_len, n_needles=args.n_needles)
         rows.append(row)
         print(

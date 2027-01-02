@@ -257,4 +257,44 @@ End-to-end serving and Teacher-Forcing KL benchmark using [`ninehills/llm-perf-b
 | `agent_text` (`2/2`, `169` tok) | **`0.0415` · N/A · `96.79%` · `1.068`** | **`0.0437` · N/A · `94.94%` · `1.070`** |
 | `long_context` (`3/3`, `1,501` tok) | `0.1865` · N/A · `89.83%` · `1.202` | `0.1940` · N/A · `89.60%` · `1.194` |
 
-> *Note:* `agent_vision` (`2` multi-turn tool+image baseline records in `lite.jsonl`) triggered `1` retokenization drift and `1` prompt-replay error inside `perfbench kl`'s multimodal tool-call replay (`0/2` scored); all `4/4` `image_chat` multimodal prompts evaluated with `0%` drift (`k3 = 0.0072`, `Top-1 = 97.84%`). Stacking native `FP8 KV` onto `1-KV` adds only `+0.0009` Top-20 KL and `-0.30 pp` Top-1 agreement.
+> *Note (`suite_d` Gate & Replay Audit):* `agent_vision` (`2` multi-turn tool+image baseline records in `lite.jsonl`) triggered `1` retokenization drift and `1` prompt-replay error inside `perfbench kl`'s multimodal tool-call replay (`0/2` scored); **explicitly, in the raw JSON (`benchmarks/results/roadmap_2026/llm_perf_bench_qwen4_h100.json`), `suite_d_kl_vs_10l_bf16.gate.status` therefore reports `"FAIL"` solely due to that `1/15` (`6.67% > 1.0%`) upstream `agent_vision` replay drift** (automated audit: `python scripts/audit_perfbench_kl_buckets.py`). Across all `13/13` scored non-drifted sessions—including all `4/4` `image_chat` multimodal prompts (`k3 = 0.0072`, `Top-1 = 97.84%`, `0%` drift) and `0` NaN/Inf tokens—global `Top-20 KL = 0.0055` and `Top-1 = 96.32%`. Stacking native `FP8 KV` onto `1-KV` adds only `+0.0009` Top-20 KL and `-0.30 pp` Top-1 agreement.
+
+
+---
+
+### 4.6 Asymmetric `FP8-K / INT4-V` Split-K Decode (`R06`) & Operating-Envelope Crossover (`R04`)
+
+Reproducible H100 (`sm_90`, PyTorch `2.13.0+cu130`) micro-benchmark (`scripts/bench_fp8k_int4v_h100.py`, raw artifact: [`results/roadmap_2026/r06_fp8k_int4v_h100.json`](results/roadmap_2026/r06_fp8k_int4v_h100.json)) for the GQA-grouped Tensor-Core Triton Split-K decode kernel (`lastkv.ops.fused_fp8k_int4v_splitk_decode`, exact Qwen4 geometry `H_q = 16, H_kv = 2, D = 256`). Keeping Keys in **`float8_e4m3fn`** (per-token-head scale) while packing Values into **symmetric group-64 INT4** compresses the single shared donor KV layer from `2,048 → 792 B/tok` (**`2.586×`** vs. `1-KV BF16`, **`25.86×`** vs. `10L Full-KV BF16`, or **`396 MiB` @ `512K`**).
+
+#### H100 80GB GQA-Grouped Split-K Decode Kernel vs. PyTorch BF16 Flash-Decoding SDPA (`H_q=16, H_kv=2, D=256`)
+
+| Workload (`B × S`) | `1-KV BF16` KV | `FP8-K + INT4-V` KV (`Ratio`) | `BF16 SDPA` (ms) | **`FP8-K/INT4-V` Triton** (ms) | Effective HBM BW | Max Abs Err vs. FP32 Oracle | LSE Err |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `B=1 × 32K` | `64.0 MiB` | **`24.75 MiB`** (`2.59×`) | `0.0523 ms` | `0.2469 ms` | `105.1 GB/s` | `1.5e-5` | `1e-6` |
+| `B=1 × 128K` | `256.0 MiB` | **`99.00 MiB`** (`2.59×`) | `0.1208 ms` | `0.2452 ms` | `423.4 GB/s` | `8.0e-6` | `1e-6` |
+| `B=1 × 256K` | `512.0 MiB` | **`198.0 MiB`** (`2.59×`) | `0.2112 ms` | `0.3663 ms` | `566.8 GB/s` | `8.0e-6` | `1e-6` |
+| `B=1 × 512K` | `1,024 MiB` | **`396.0 MiB`** (`2.59×`) | `0.3907 ms` | `0.5888 ms` | `705.2 GB/s` | `1.5e-5` | `1e-6` |
+| **`B=16 × 128K`** | `4,096 MiB` | **`1,584 MiB`** (`2.59×`) | `1.4931 ms` | **`1.4444 ms` (`1.034×` faster)** | **`1,149.9 GB/s`** | **`1.5e-5`** | **`1e-6`** |
+
+#### `32K → 512K` Partial-RoPE Tail Needle Retrieval & Cosine Fidelity (`rotary_dim=64`, `base=10M`, hard near-miss distractors)
+
+| Context Length | FP32 Oracle Top-1 | `BF16` Top-1 / Cos | **`FP8-K + INT4-V` (`R06`) Top-1 / Cos / MAE** | `INT4-K + INT4-V` Top-1 / Cos / MAE |
+|---:|---:|---:|---:|---:|
+| **`32K`** | `100.00%` | `100.00%` / `0.999998` | **`100.00%` / `0.994352` / `2.3e-4`** | `100.00%` / `0.993838` / `2.4e-4` |
+| **`64K`** | `100.00%` | `100.00%` / `0.999999` | **`100.00%` / `0.994987` / `1.6e-4`** | `100.00%` / `0.994553` / `1.7e-4` |
+| **`128K`** | `100.00%` | `100.00%` / `0.999999` | **`100.00%` / `0.994069` / `1.2e-4`** | `100.00%` / `0.993607` / `1.2e-4` |
+| **`256K`** | `98.44%` | `98.44%` / `0.999999` | **`98.44%` / `0.994735` / `8.0e-5`** | `98.44%` / `0.994282` / `9.0e-5` |
+| **`512K`** | `100.00%` | `100.00%` / `0.999999` | **`100.00%` / `0.994497` / `6.0e-5`** | `100.00%` / `0.994058` / `6.0e-5` |
+
+> *Tail Takeaway:* Keeping Keys in `FP8-E4M3FN` eliminates long-range RoPE phase drift across `32K → 512K`: `FP8-K + INT4-V` matches the FP32 oracle Top-1 needle retrieval rate **at every single length (`32K` through `512K`)**, maintains a completely flat `0.9941–0.9950` output cosine similarity (no cliff past `128K`), and consistently beats symmetric `INT4-K + INT4-V` at all 5 context scales.
+
+#### `(Context Length × Concurrency)` Operating-Envelope Crossover Matrix (`R04`)
+
+When deploying `LastKV` (`C = 2048` local window + 1 shared donor layer) vs. standard Full-KV on `H100 / Blackwell (SM100/SM120)`:
+
+| Regime (`Context × Concurrency`) | Bottleneck | `LastKV` Behavior | Recommended Setting |
+|---|---|---|---|
+| **Short Prompts (`S <= 2048`, any `C`)** | Compute / Launch | **Native zero-tax fast path** bypasses donor attention & LSE merge (`0%` LastKV tax) | Default (`auto`) |
+| **Medium Context (`4K–32K`), Low KV Occupancy (`< 50%` pool, e.g. `8×H100` `lite5x`)** | Compute / Two-zone LSE | Sustains `90%–94%` of Full-KV peak TPS; lower KV occupancy (`-9` to `-12 pp`) and `+6.8–8.4 pp` prefix-cache hit rate at `C=64–96` | Enable CUDA Graphs (runtime-`Q` `merge_lse_2way` + `SM100/SM120` meta) & `L2PersistingWindow` (`1.47×` @ `16K B=1`) |
+| **KV-Bound Concurrency (`1×H100 C >= 16` `lite5x`, or `8×H100` saturated)** | HBM KV Capacity & Prefix Eviction | **LastKV Crossover Win**: **`2.0×` higher SLA concurrency**, **`2.87×` lower P95 TTFT**, **`+12.0%` throughput**, `2.5×–3.7×` higher prefix hit | `LastKV 1L` (`BF16` or `FP8 KV` / `FP8-K + INT4-V`) |
+| **Long Context (`128K–1M`, `1×H100` or Edge `16–32GB` Mac/GPU)** | Hard HBM OOM Wall | **Strict Win (`6.0×` `128K` iso-SLO; `1M` `B=1` @ `117.37 tok/s` vs Full-KV OOM @ `254K`; `16GB` Mac `47K → 1M` cap)** | `LastKV 1L` + `FP8` or `FP8-K + INT4-V` (`25.86×` global KV reduction) |
