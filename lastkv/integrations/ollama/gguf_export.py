@@ -215,7 +215,7 @@ def export_lastkv_gguf(
 
 
 def inspect_gguf_file(path: str | Path, *, load_tensors: bool = False) -> Dict[str, Any]:
-    """Read and validate a GGUF v3 file header, KV metadata, and tensor table."""
+    """Read GGUF v3 metadata and validate tensor bounds, optionally loading arrays."""
     raw = Path(path).read_bytes()
     pos = 0
 
@@ -276,12 +276,12 @@ def inspect_gguf_file(path: str | Path, *, load_tensors: bool = False) -> Dict[s
     alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
     data_start = _align_up(pos, alignment)
     loaded: Dict[str, np.ndarray] = {}
-    if load_tensors:
-        for name, ts in tensors.items():
-            start = data_start + ts.offset
-            end = start + ts.nbytes
-            if end > len(raw):
-                raise ValueError(f"Tensor {name} overflows GGUF file ({end} > {len(raw)})")
+    for name, ts in tensors.items():
+        start = data_start + ts.offset
+        end = start + ts.nbytes
+        if end > len(raw):
+            raise ValueError(f"Tensor {name} overflows GGUF file ({end} > {len(raw)})")
+        if load_tensors:
             loaded[name] = np.frombuffer(raw[start:end], dtype=_GGML_TO_NP[ts.ggml_type]).reshape(ts.shape).copy()
 
     return {
