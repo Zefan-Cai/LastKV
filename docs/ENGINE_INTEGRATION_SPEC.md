@@ -82,4 +82,6 @@ Run the self-contained MLX (with NumPy fallback for CI) reference implementation
 python examples/mlx_lastkv/mlx_lastkv_reference.py --fixture-dir tests/golden_parity
 ```
 
+The functions follow the type of their inputs (`mx.array` or `np.ndarray`). `--backend mlx` requires MLX and runs all five fixtures with MLX arrays; `--backend numpy` forces NumPy; the default `auto` uses MLX when it is installed.
+
 See [`examples/mlx_lastkv/mlx_lastkv_reference.py`](../examples/mlx_lastkv/mlx_lastkv_reference.py) for `lse_merge_two_zone`, `partial_rope_project_q`, `partial_rope_project_o`, and rollback-safe `BoundedConsumerKVState`.
